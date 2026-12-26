@@ -1,5 +1,5 @@
 // From the flat design to a finished solid, for every kind of thing you can make.
-import { copies, flatten, loopsOf, mul, objMatrix, clamp } from './geo.js';
+import { app, copies, flatten, inv, loopsOf, mul, objMatrix, clamp } from './geo.js';
 import * as K from './kernel.js';
 import { buildCutter } from './cutter.js';
 
@@ -482,10 +482,10 @@ function sheets(objs) {
     const drawn = isText(o) || isLine(o) || o.ink;
     // each copy round a circle or along a row is a sheet of its own; the halves of a mirrored shape are one
     const each = !drawn && ['circle', 'row'].includes(o.pat?.k) ? copies(o).map((c) => [c]) : [undefined];
-    for (const only of each) {
-      const a = objArea(o, undefined, only);
-      if (!a.isEmpty()) flatOnes.push({ o, a, drawn, size: a.area(), b: a.bounds() });
-    }
+    each.forEach((only, c) => {
+      const a = objArea(o, undefined, only), m = mul(UP, mul(only ? only[0] : [1, 0, 0, 1, 0, 0], objMatrix(o)));
+      if (!a.isEmpty()) flatOnes.push({ o, c, m, a, drawn, size: a.area(), b: a.bounds() });
+    });
   }
   const apart = (s, t) => s.b.max[0] < t.b.min[0] || t.b.max[0] < s.b.min[0] || s.b.max[1] < t.b.min[1] || t.b.max[1] < s.b.min[1];
   for (const s of flatOnes.reverse()) {
@@ -501,6 +501,57 @@ function sheets(objs) {
     out.splice(at, 0, s);
   }
   return out;
+}
+
+/** One edge of a sheet, cut up by which sheet lies right behind it, so that each stretch parts just two shapes. */
+function stretches(edge, behind) {
+  let rest = edge;
+  const bits = [], long = 0.04 * 2.5; // a hairline is 0.04 wide: anything under 2.5 mm goes with its neighbour
+  for (const t of behind) {
+    if (rest.isEmpty()) break;
+    const near = grow(t.a, 0.05);
+    bits.push(...parts(both(rest, near)));
+    rest = sub(rest, near);
+  }
+  bits.push(...parts(rest));
+  const out = bits.filter((b) => b.area() >= long);
+  for (const b of bits) {
+    if (b.area() >= long) continue;
+    const near = grow(b, 0.1), i = out.findIndex((q) => !both(q, near).isEmpty());
+    if (i >= 0) out[i] = add(out[i], b); else if (b.area() > 0.04) out.push(b);
+  }
+  return out;
+}
+/** How far a point is from an area, 0 inside it. */
+function away(polys, x, y) {
+  if (K.insideTest(polys)(x, y)) return 0;
+  let best = Infinity;
+  for (const l of polys) l.forEach((a, i) => {
+    const b = l[(i + 1) % l.length], dx = b[0] - a[0], dy = b[1] - a[1], u = clamp(((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy || 1), 0, 1);
+    best = Math.min(best, Math.hypot(a[0] + u * dx - x, a[1] + u * dy - y));
+  });
+  return best;
+}
+/**
+ * Give every inside line a mark (a spot on its shape, so it stays with the shape when that moves, turns or
+ * changes size), and find the ones that were turned off.
+ */
+function markLines(lines, off = []) {
+  for (const l of lines) {
+    const pts = (l.polys = l.at.toPolygons()).flat(), n = pts.length, x = pts.reduce((t, q) => t + q[0], 0) / n, y = pts.reduce((t, q) => t + q[1], 0) / n;
+    const spot = pts.reduce((a, b) => (Math.hypot(b[0] - x, b[1] - y) < Math.hypot(a[0] - x, a[1] - y) ? b : a));
+    l.mark = [l.s.o.id, l.s.c, ...app(inv(l.s.m), ...spot).map((v) => +v.toFixed(5))];
+    l.off = [];
+  }
+  for (const k of off) {
+    let best = 1, hit = null; // mm
+    for (const l of lines) {
+      if (l.s.o.id !== k[0] || l.s.c !== k[1]) continue;
+      const d = away(l.polys, ...app(l.s.m, k[2], k[3]));
+      if (d < best) (best = d), (hit = l);
+    }
+    hit?.off.push(k);
+  }
 }
 
 function cutter(objs, p) {
@@ -523,14 +574,16 @@ function cutter(objs, p) {
           const pen = s.o.ink * Math.abs(s.o.sx), d = (clamp(pen, w, 2.5) - pen) / 2;
           if (Math.abs(d) > 0.02) a = grow(a, d);
         }
-        lines.push(seen(a));
+        a = seen(a);
+        for (const q of isText(s.o) ? [a] : parts(a)) if (!q.isEmpty()) lines.push({ s, a: q, at: q });
         continue;
       }
-      if (s.inside && K.inradius(s.a, 4) < 2) lines.push(seen(s.a)); // small dots stay solid
+      if (s.inside && K.inradius(s.a, 4) < 2) lines.push(...parts(seen(s.a)).map((q) => ({ s, a: q, at: q }))); // small dots stay solid
       else if (s.inside || p.overlap !== false) {
         // the part of its edge that shows and is not the outline: a hairline first, then as wide as a line
         const edge = both(seen(sub(grow(s.a, 0.02), grow(s.a, -0.02))), deep);
-        lines.push(unionCS(parts(edge).filter((e) => e.area() > 0.04).map((e) => grow(e, w / 2 - 0.02))));
+        const behind = S.slice(0, S.indexOf(s)).filter((t) => !t.drawn).reverse();
+        for (const e of stretches(edge, behind)) lines.push({ s, a: grow(e, w / 2 - 0.02), at: e });
       }
       if (p.overlap !== false) front = front ? add(front, s.a) : s.a;
     }
@@ -538,9 +591,9 @@ function cutter(objs, p) {
     // only lines: the outermost ones make the outline, whatever they go round is pressed in
     all = K.fillHoles(unionCS(S.map((s) => s.a)));
     for (const s of S) {
-      if (isText(s.o) || s.o.ink) { if (both(s.a, grow(all, -0.5)).area() > 0.98 * s.size) lines.push(s.a); continue; }
+      if (isText(s.o) || s.o.ink) { if (both(s.a, grow(all, -0.5)).area() > 0.98 * s.size) lines.push({ s, a: s.a, at: s.a }); continue; }
       const rest = K.tidy(both(s.a, grow(all, -s.o.lw - 0.1)), 0.05);
-      if (!rest.isEmpty()) lines.push(both(s.a, grow(rest, s.o.lw + 0.2)));
+      for (const q of parts(both(s.a, grow(rest, s.o.lw + 0.2)))) lines.push({ s, a: q, at: q });
     }
   }
   if (!all) return null;
@@ -550,9 +603,12 @@ function cutter(objs, p) {
   const bite = holes.length ? unionCS(parts(H).filter((h) => sub(h, outer).area() > 0.02)) : K.empty();
   const shape = K.tidy(bite.isEmpty() ? outer : sub(outer, bite), 0.02);
   const inner = bite.isEmpty() ? cut : sub(cut, grow(bite, 0.01));
-  let foot = unionCS(lines);
+  markLines(lines, p.linesOff);
+  let foot = unionCS(lines.filter((l) => !l.off.length).map((l) => l.a));
   if (!inner.isEmpty()) foot = sub(foot, inner);
-  return buildCutter(K, shape, inner, foot, p);
+  const solidPart = inner.isEmpty() ? shape : sub(shape, inner);
+  const list = lines.map((l) => ({ mark: l.mark, off: l.off, polys: both(l.a, solidPart).toPolygons() })).filter((l) => l.polys.length);
+  return { ...buildCutter(K, shape, inner, foot, p), lines: list, shape: solidPart.toPolygons() };
 }
 
 // ---------- everything together ----------
