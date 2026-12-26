@@ -1001,6 +1001,8 @@ function sizeAll(to) {
   if (P.ref) for (const q of ['x', 'y', 'w', 'h']) P.ref[q] *= k;
   if (P.p.hang?.at) for (const v of Object.values(P.p.hang.at)) { v[0] *= k; v[1] *= k; }
 }
+/** Cookie cutters: does the edge of a shape in front of another one press a line? Designs from before this choice have it on. */
+const overlapSwitch = () => toggle('Lines where shapes overlap', P.p.overlap !== false, (v) => (P.p.overlap = v));
 const maxCookie = () => 170 - 2 * P.p.rimWidth;
 function wholeSize() {
   if (!P.objs.length) return [];
@@ -1026,6 +1028,7 @@ function drawPanel() {
   if (P.mode === 'ring') out.push(...ringSize());
   if (P.p.hang) out.push(...hangPicker());
   if (P.mode === 'cutter') out.push(note('The outside edge cuts the cookie. Lines and shapes inside it press a pattern into the dough. Holes cut right through.'));
+  if (P.mode === 'cutter' && P.objs.length) out.push(overlapSwitch());
   if (P.mode !== 'ring') out.push(...wholeSize());
   if (P.objs.length > 1) out.push(note('To pick up several shapes, start on an empty spot and drag a box round them.'));
   if (P.objs.length || P.mode === 'ring') out.push(btn('cube', 'Make it 3D', () => setStep('make'), 'big'));
@@ -1038,7 +1041,7 @@ const BANDS = [['flat', 'Smooth'], ['round', 'Round'], ['rope', 'Rope'], ['wave'
 const canPush = () => (P.mode === 'ring' ? P.objs.length && ['flat', 'gem', 'princess', 'wrap'].includes(P.p.top) : P.mode !== 'cutter' && P.p.how === 'flat');
 function tabsFor() {
   if (P.mode === 'ring') return [['top', 'Top'], ['band', 'Band'], ...(canPush() ? [['push', 'Push & pull']] : []), ['size', 'Size']];
-  if (P.mode === 'cutter') return [['cut', 'Cutter'], ['walls', 'Walls']];
+  if (P.mode === 'cutter') return [['cut', 'Cutter'], ['lines', 'Lines'], ['walls', 'Walls']];
   return [['shape', '3D'], ...(canPush() ? [['push', 'Push & pull']] : []), ['hang', P.mode === 'earrings' ? 'Wear' : 'Hang'], ['size', 'Size']];
 }
 function makePanel() {
@@ -1083,6 +1086,7 @@ function makePanel() {
     P.objs.length && ['repeat', 'pattern'].includes(q.top) && !['flat', 'round'].includes(q.band) && note('Shapes all round the band need a smooth or round band, so this one is shown smooth.'));
   else if (tab === 'push') out.push(...pushPanel());
   else if (tab === 'cut') out.push(...wholeSize(), slider('Cutter height', q.height, 8, 25, 0.5, (v) => (q.height = v)), slider('Pattern depth', q.creaseDrop, 1, 8, 0.5, (v) => (q.creaseDrop = v), (v) => `${v} mm below the edge`), note(built?.info?.bridges ? `${built.info.bridges} ${built.info.bridges > 1 ? 'bridges hold' : 'bridge holds'} the inside pieces in place.` : 'Lines and shapes inside the outline press a pattern into the dough.'));
+  else if (tab === 'lines') out.push(...linesPanel());
   else if (tab === 'walls') {
     const num = (label, k, lo, hiV, st) => h('label', { class: 'num' }, label, h('input', { type: 'number', id: 'n-' + k, min: lo, max: hiV, step: st, value: q[k], onchange: (e) => { const v = +e.target.value; if (v >= lo && v <= hiV) { q[k] = v; if (q.rimThick > q.height - 3) q.rimThick = q.height - 3; if (q.edge > q.base) q.base = q.edge; } else toast(`Use ${lo} to ${hiV} mm.`); commit(); } }));
     out.push(note('All in millimetres.'), h('div', {}, num('Cutting edge', 'edge', 0.4, 2, 0.1), num('Wall at the rim', 'base', 0.8, 4, 0.1), num('Rim width', 'rimWidth', 1.5, 10, 0.5), num('Rim thickness', 'rimThick', 0.6, 5, 0.1), num('Thinnest inside line', 'creaseMin', 0.6, 2.5, 0.1), num('Bridge spacing', 'bridgeEvery', 8, 60, 1), num('Bridge width', 'bridgeWidth', 1.5, 8, 0.5)), h('button', { class: 'big alt', onclick: () => { Object.assign(q, CUT); commit(); } }, 'Put them back'));
@@ -1111,6 +1115,44 @@ function pushPanel() {
   out.push(slider('Height', r.d, -Math.ceil(H), 8, 0.1, (v) => setRegion(v), (v) => (v <= -H + 0.35 ? 'right through' : v > 0.05 ? `up ${v.toFixed(1)} mm` : v < -0.05 ? `in ${(-v).toFixed(1)} mm` : 'level')));
   out.push(options('', r.top, [['flat', 'Straight', 'flat'], ['dome', 'Dome', 'dome']], (k) => { setRegion(r.d, k); }, 2));
   return out;
+}
+/** Cookie cutters: every inside line on a little map, to turn off and on one by one. */
+function linesPanel() {
+  const L = built?.info?.lines, out = [overlapSwitch()];
+  if (!L) return [...out, note(built?.empty ? 'Draw something first.' : 'Building')];
+  if (!L.length) return [...out, note('There are no inside lines yet.')];
+  const b = bounds(built.info.shape), m = Math.max(b.w, b.h) * 0.06, flip = built.info.flipped ? -1 : 1;
+  const d = (polys) => polys.map((l) => 'M' + l.map(([x, y]) => `${(flip * x).toFixed(2)} ${(-y).toFixed(2)}`).join('L') + 'Z').join('');
+  const gone = L.filter((l) => l.off.length).length;
+  const box = h('div', { html: `<svg id="map" class="lines" viewBox="${(flip < 0 ? -b.x1 : b.x0) - m} ${-b.y1 - m} ${b.w + 2 * m} ${b.h + 2 * m}" role="group" aria-label="Inside lines"><path class="cookie" fill-rule="evenodd" d="${d(built.info.shape)}"/>${L.map((l, i) => `<path class="${l.off.length ? 'no' : ''}" fill-rule="evenodd" d="${d(l.polys)}"/><path class="hit" data-l="${i}" tabindex="0" role="switch" aria-checked="${!l.off.length}" aria-label="Line ${i + 1}" d="${d(l.polys)}"/>`).join('')}</svg>` });
+  const flick = (e) => { const i = e.target.dataset?.l; if (i !== undefined) { flickLine(L[i]); return true; } };
+  box.addEventListener('click', flick);
+  box.addEventListener('keydown', (e) => { if ((e.key === ' ' || e.key === 'Enter') && flick(e)) e.preventDefault(); });
+  out.push(note('Tap a line to turn it off, here or on the 3D shape. Tap it again to bring it back.'), box);
+  if (gone) out.push(h('button', { class: 'big alt', onclick: () => { delete P.p.linesOff; for (const l of L) l.off = []; outline(); commit(); } }, gone > 1 ? `Bring back all ${gone} lines` : 'Bring the line back'));
+  return out;
+}
+function flickLine(l) {
+  const all = P.p.linesOff || [], was = l.off.map(String);
+  P.p.linesOff = was.length ? all.filter((k) => !was.includes(String(k))) : [...all, l.mark];
+  l.off = was.length ? [] : [l.mark];
+  if (!P.p.linesOff.length) delete P.p.linesOff;
+  outline(); commit();
+}
+/** The inside line nearest to where the 3D shape was tapped, if one is close. */
+function lineAt(e) {
+  const i = built?.info, p = i?.lines && view3.onPlane(e, P.p.height - P.p.creaseDrop);
+  if (!p) return null;
+  const x = i.flipped ? -p[0] : p[0], y = p[1];
+  let best = Math.max(3, view3.R * 0.05), hit = null;
+  for (const l of i.lines) {
+    if (inPoly(l.polys, x, y)) return l;
+    for (const q of l.polys) q.forEach((a, j) => {
+      const b = q[(j + 1) % q.length], dx = b[0] - a[0], dy = b[1] - a[1], u = clamp(((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy || 1), 0, 1), r = Math.hypot(a[0] + u * dx - x, a[1] + u * dy - y);
+      if (r < best) (best = r), (hit = l);
+    });
+  }
+  return hit;
 }
 function setRegion(d, top) {
   const r = built.regions.find((q) => q.key === region.key);
@@ -1149,6 +1191,8 @@ function drop([x, y, z]) {
 }
 function outline() {
   if (!view3) return;
+  // lines that are off show as a thin outline, so they can be found again
+  if (P?.mode === 'cutter' && tab === 'lines' && step === 'make' && built?.info?.lines) return view3.outline(built.info.lines.filter((l) => l.off.length).flatMap((l) => l.polys.map((q) => q.map(([x, y]) => [built.info.flipped ? -x : x, y, P.p.height - P.p.creaseDrop]))));
   if (!region || tab !== 'push' || !built?.regions || built.empty) return view3.outline([]);
   view3.outline(built.regions.filter((r) => (scope === 'group' ? r.group === region.group : r.key === region.key)).flatMap((r) => r.polys.map((l) => l.map((p) => lift(p, r.top === 'dome' ? -0.4 * (P.p.h || 0) : Math.max(r.d, 0) + 0.05)[0]))));
 }
@@ -1165,6 +1209,7 @@ async function start3() {
   const el = $('three');
   const under = (e) => { const p = view3.pick(e); if (!p || !built?.regions) return null; const q = drop(p); return built.regions.find((r) => inPoly(r.polys, q[0], q[1])) || null; };
   el.addEventListener('pointerdown', (e) => {
+    if (tab === 'lines' && step === 'make' && P.mode === 'cutter') { from = { x: e.clientX, y: e.clientY, line: lineAt(e), moved: false }; return; }
     if (tab !== 'push' || step !== 'make' || !canPush()) return;
     const r = under(e), same = r && region && (scope === 'group' ? r.group === region.group : r.key === region.key);
     from = { x: e.clientX, y: e.clientY, r, pull: same, d: r?.d, moved: false };
@@ -1180,6 +1225,7 @@ async function start3() {
     const f = from;
     from = null;
     view3.ctl.enabled = true;
+    if ('line' in f) { if (f.line && !f.moved) flickLine(f.line); return; }
     if (f.pull && f.moved) commit(); else if (!f.moved) { region = f.r; outline(); panel(); }
   });
 }
@@ -1295,7 +1341,7 @@ function rebuild() {
         }
         outline(); hangHandles();
         const sliding = document.activeElement?.type === 'range' && document.activeElement.matches(':active');
-        if (!sliding && document.activeElement?.id !== 'txt' && (first || (tab === 'push' && names !== b.regions.map((r) => r.key).join()) || was !== tell(b.info) || tab === 'cut')) panel();
+        if (!sliding && document.activeElement?.id !== 'txt' && (first || (tab === 'push' && names !== b.regions.map((r) => r.key).join()) || was !== tell(b.info) || ['cut', 'lines'].includes(tab))) panel();
         if (step === 'print') printSheet();
         clearTimeout(rebuild.th);
         rebuild.th = setTimeout(() => { if (P && built === b && !b.empty && step !== 'draw') { P.thumb = view3.shot(220); remember(); } }, 700);

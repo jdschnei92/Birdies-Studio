@@ -102,6 +102,13 @@ input[type=range]::-moz-range-thumb{width:26px;height:26px;border-radius:50%;bac
 #map{width:100%;height:190px;background:#fff;border-radius:18px;box-shadow:inset 0 0 0 2px var(--line);touch-action:manipulation}
 #map path{cursor:pointer;stroke:var(--ink);vector-effect:non-scaling-stroke;stroke-width:1.5}
 #map .on{stroke-width:5;stroke:var(--ink)}
+#map.lines{height:260px}
+#map.lines path{pointer-events:none;fill:#2450d8;stroke:#2450d8;stroke-width:1}
+#map.lines .cookie{fill:#ffe9b8;stroke:var(--ink);stroke-width:2}
+#map.lines .no{fill:#fff;stroke:var(--ink);stroke-dasharray:3 3;stroke-opacity:.55}
+#map.lines .hit{pointer-events:all;fill:transparent;stroke:transparent;stroke-width:14}
+#map.lines .hit:focus-visible{outline:none;stroke:#2450d866}
+@media(hover:hover){#map.lines .hit:hover{stroke:#2450d833}}
 .updn{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .updn button{background:var(--sun);border-radius:18px;min-height:60px;font:600 17px var(--head);display:flex;align-items:center;justify-content:center;gap:8px}.updn button{padding:0 8px;line-height:1.1}.updn svg{width:24px;flex:none}
 .num{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:15px;min-height:46px}
