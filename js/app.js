@@ -1001,6 +1001,8 @@ function sizeAll(to) {
   if (P.ref) for (const q of ['x', 'y', 'w', 'h']) P.ref[q] *= k;
   if (P.p.hang?.at) for (const v of Object.values(P.p.hang.at)) { v[0] *= k; v[1] *= k; }
 }
+/** Cookie cutters: does the edge of a shape in front of another one press a line? Designs from before this choice have it on. */
+const overlapSwitch = () => toggle('Lines where shapes overlap', P.p.overlap !== false, (v) => (P.p.overlap = v));
 const maxCookie = () => 170 - 2 * P.p.rimWidth;
 function wholeSize() {
   if (!P.objs.length) return [];
@@ -1026,6 +1028,7 @@ function drawPanel() {
   if (P.mode === 'ring') out.push(...ringSize());
   if (P.p.hang) out.push(...hangPicker());
   if (P.mode === 'cutter') out.push(note('The outside edge cuts the cookie. Lines and shapes inside it press a pattern into the dough. Holes cut right through.'));
+  if (P.mode === 'cutter' && P.objs.length) out.push(overlapSwitch());
   if (P.mode !== 'ring') out.push(...wholeSize());
   if (P.objs.length > 1) out.push(note('To pick up several shapes, start on an empty spot and drag a box round them.'));
   if (P.objs.length || P.mode === 'ring') out.push(btn('cube', 'Make it 3D', () => setStep('make'), 'big'));
@@ -1082,7 +1085,7 @@ function makePanel() {
   } else if (tab === 'band') out.push(options('', q.band, BANDS, (k) => (q.band = k)), slider('Width', q.bandW, 2, 12, 0.1, (v) => (q.bandW = v)), slider('Thickness', q.bandT, 1.2, 4, 0.1, (v) => (q.bandT = v)),
     P.objs.length && ['repeat', 'pattern'].includes(q.top) && !['flat', 'round'].includes(q.band) && note('Shapes all round the band need a smooth or round band, so this one is shown smooth.'));
   else if (tab === 'push') out.push(...pushPanel());
-  else if (tab === 'cut') out.push(...wholeSize(), slider('Cutter height', q.height, 8, 25, 0.5, (v) => (q.height = v)), slider('Pattern depth', q.creaseDrop, 1, 8, 0.5, (v) => (q.creaseDrop = v), (v) => `${v} mm below the edge`), note(built?.info?.bridges ? `${built.info.bridges} ${built.info.bridges > 1 ? 'bridges hold' : 'bridge holds'} the inside pieces in place.` : 'Lines and shapes inside the outline press a pattern into the dough.'));
+  else if (tab === 'cut') out.push(...wholeSize(), slider('Cutter height', q.height, 8, 25, 0.5, (v) => (q.height = v)), slider('Pattern depth', q.creaseDrop, 1, 8, 0.5, (v) => (q.creaseDrop = v), (v) => `${v} mm below the edge`), overlapSwitch(), note(built?.info?.bridges ? `${built.info.bridges} ${built.info.bridges > 1 ? 'bridges hold' : 'bridge holds'} the inside pieces in place.` : 'Lines and shapes inside the outline press a pattern into the dough.'));
   else if (tab === 'walls') {
     const num = (label, k, lo, hiV, st) => h('label', { class: 'num' }, label, h('input', { type: 'number', id: 'n-' + k, min: lo, max: hiV, step: st, value: q[k], onchange: (e) => { const v = +e.target.value; if (v >= lo && v <= hiV) { q[k] = v; if (q.rimThick > q.height - 3) q.rimThick = q.height - 3; if (q.edge > q.base) q.base = q.edge; } else toast(`Use ${lo} to ${hiV} mm.`); commit(); } }));
     out.push(note('All in millimetres.'), h('div', {}, num('Cutting edge', 'edge', 0.4, 2, 0.1), num('Wall at the rim', 'base', 0.8, 4, 0.1), num('Rim width', 'rimWidth', 1.5, 10, 0.5), num('Rim thickness', 'rimThick', 0.6, 5, 0.1), num('Thinnest inside line', 'creaseMin', 0.6, 2.5, 0.1), num('Bridge spacing', 'bridgeEvery', 8, 60, 1), num('Bridge width', 'bridgeWidth', 1.5, 8, 0.5)), h('button', { class: 'big alt', onclick: () => { Object.assign(q, CUT); commit(); } }, 'Put them back'));

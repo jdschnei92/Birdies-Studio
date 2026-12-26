@@ -8,9 +8,9 @@ const UP = [1, 0, 0, -1, 0, 0]; // screen y points down, printer y points up
 
 // ---------- the flat design ----------
 /** One object with all its pattern copies, as an area. */
-export function objArea(o, tol) {
+export function objArea(o, tol, only) {
   const loops = loopsOf(o), m0 = objMatrix(o), out = [];
-  for (const c of copies(o)) {
+  for (const c of only || copies(o)) {
     const m = mul(UP, mul(c, m0));
     if (o.role === 'line' || !loops.every((l) => l.c)) {
       for (const l of loops) { const p = flatten(l, m, tol); if (p.length > 1) out.push(K.stroke(p, o.lw, l.c)); }
@@ -474,23 +474,75 @@ function ring(R, p) {
 const domed = (c, h) => { const f = K.inflate(c, h); return between(f.t, (i) => f.Z[i], () => 0); };
 
 // ---------- cookie cutter ----------
-function cutter(objs, p) {
-  const solid = [], lines = [], holes = [];
-  let all = null;
+/** The design as sheets of paper, back to front. A detail hidden behind a bigger shape is moved to lie on it. */
+function sheets(objs) {
+  const flatOnes = [], out = [];
   for (const o of objs) {
-    let a = objArea(o);
-    if (a.isEmpty()) continue;
-    if (o.role === 'hole') { holes.push(a); continue; }
-    const inside = all && both(a, all).area() > 0.98 * a.area();
-    if (isText(o)) { lines.push({ a, o }); continue; } // words are stamped as whole letters
-    if (isLine(o)) { lines.push({ a, o }); continue; }
-    if (o.ink) { // pen lines traced from a photo: even out the pen width like the cookie cutter app does
-      const w = o.ink * Math.abs(o.sx), d = (clamp(w, p.creaseMin, 2.5) - w) / 2;
-      lines.push({ a: Math.abs(d) > 0.02 ? grow(a, d) : a, o });
-    } else if (inside) lines.push({ a: K.inradius(a, 4) < 2 ? a : sub(grow(a, p.creaseMin / 2), grow(a, -p.creaseMin / 2)), o }); // small dots stay solid
-    else { solid.push(a); all = all ? add(all, a) : a; }
+    if (o.role === 'hole') continue;
+    const drawn = isText(o) || isLine(o) || o.ink;
+    // each copy round a circle or along a row is a sheet of its own; the halves of a mirrored shape are one
+    const each = !drawn && ['circle', 'row'].includes(o.pat?.k) ? copies(o).map((c) => [c]) : [undefined];
+    for (const only of each) {
+      const a = objArea(o, undefined, only);
+      if (!a.isEmpty()) flatOnes.push({ o, a, drawn, size: a.area(), b: a.bounds() });
+    }
   }
-  if (!all && lines.length) { all = unionCS(lines.map((l) => l.a)); all = K.fillHoles(all); lines.length = 0; }
+  const apart = (s, t) => s.b.max[0] < t.b.min[0] || t.b.max[0] < s.b.min[0] || s.b.max[1] < t.b.min[1] || t.b.max[1] < s.b.min[1];
+  for (const s of flatOnes.reverse()) {
+    let at = 0, over = [];
+    out.forEach((t, i) => {
+      if (t.drawn || apart(s, t)) return;
+      const seen = both(s.a, t.a).area();
+      if (seen > 0.98 * s.size && t.size > 1.02 * s.size) at = i + 1;
+      if (seen > 0) over.push(t.a);
+    });
+    // a line hidden by several shapes together would be lost too
+    if (!at && s.drawn && over.length && both(s.a, unionCS(over)).area() > 0.98 * s.size) at = out.length;
+    out.splice(at, 0, s);
+  }
+  return out;
+}
+
+function cutter(objs, p) {
+  const holes = objs.filter((o) => o.role === 'hole').map((o) => objArea(o)).filter((a) => !a.isEmpty());
+  const S = sheets(objs), solid = S.filter((s) => !s.drawn), lines = [], w = p.creaseMin;
+  let all = null, under = null;
+  for (const s of solid) {
+    s.inside = !!under && both(s.a, under).area() > 0.98 * s.size;
+    under = under ? add(under, s.a) : s.a;
+  }
+  if (solid.length) {
+    all = under;
+    const deep = grow(all, -w / 2);
+    let front = null; // everything in front of the sheet at hand
+    for (const s of [...S].reverse()) {
+      const seen = (a) => (front ? sub(a, front) : a);
+      if (s.drawn) {
+        let a = s.a;
+        if (s.o.ink) { // pen lines traced from a photo: even out the pen width like the cookie cutter app does
+          const pen = s.o.ink * Math.abs(s.o.sx), d = (clamp(pen, w, 2.5) - pen) / 2;
+          if (Math.abs(d) > 0.02) a = grow(a, d);
+        }
+        lines.push(seen(a));
+        continue;
+      }
+      if (s.inside && K.inradius(s.a, 4) < 2) lines.push(seen(s.a)); // small dots stay solid
+      else if (s.inside || p.overlap !== false) {
+        // the part of its edge that shows and is not the outline: a hairline first, then as wide as a line
+        const edge = both(seen(sub(grow(s.a, 0.02), grow(s.a, -0.02))), deep);
+        lines.push(unionCS(parts(edge).filter((e) => e.area() > 0.04).map((e) => grow(e, w / 2 - 0.02))));
+      }
+      if (p.overlap !== false) front = front ? add(front, s.a) : s.a;
+    }
+  } else if (S.length) {
+    // only lines: the outermost ones make the outline, whatever they go round is pressed in
+    all = K.fillHoles(unionCS(S.map((s) => s.a)));
+    for (const s of S) {
+      if (isText(s.o) || s.o.ink) { if (both(s.a, grow(all, -0.5)).area() > 0.98 * s.size) lines.push(s.a); continue; }
+      const rest = K.tidy(both(s.a, grow(all, -s.o.lw - 0.1)), 0.05);
+      if (!rest.isEmpty()) lines.push(both(s.a, grow(rest, s.o.lw + 0.2)));
+    }
+  }
   if (!all) return null;
   const H = unionCS(holes), outer = K.tidy(K.fillHoles(all), 0.02);
   const cut = K.tidy(both(add(H, K.cutouts(all)), grow(outer, -0.4)), 0.02);
@@ -498,7 +550,7 @@ function cutter(objs, p) {
   const bite = holes.length ? unionCS(parts(H).filter((h) => sub(h, outer).area() > 0.02)) : K.empty();
   const shape = K.tidy(bite.isEmpty() ? outer : sub(outer, bite), 0.02);
   const inner = bite.isEmpty() ? cut : sub(cut, grow(bite, 0.01));
-  let foot = unionCS(lines.map((l) => l.a));
+  let foot = unionCS(lines);
   if (!inner.isEmpty()) foot = sub(foot, inner);
   return buildCutter(K, shape, inner, foot, p);
 }
