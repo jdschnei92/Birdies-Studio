@@ -14,6 +14,14 @@ To run it on a computer: `python3 -m http.server` in this folder, then open http
 - `js/build.js`, `js/kernel.js`, `js/cutter.js` 2D into 3D, and cookie cutters
 - `js/view.js` the 3D view, `js/tryon.js` trying a ring on a photo of a hand
 
+### Building Blocks (trial)
+
+`blocks.html` is a separate trial page for making solid things: draw on a flat side, push or pull it, draw on that, round the edges.
+
+- `js/blocks/app.js` the screens, `sketch.js` lines and arcs on a page, `scene.js` the 3D view
+- `js/blocks/engine.js` replays a build's steps on the CAD engine, in `worker.js`
+- `vendor/occt/wasm.js` is `occt-wasm.wasm` from the npm package occt-wasm 5.29.0, gzipped and base64 encoded, unchanged
+
 ## Other people's work in here
 
-three.js, Manifold, MediaPipe, Delaunator, Constrainautor, robust-predicates and the lettering fonts. Their licences are in `licenses/`.
+three.js, Open CASCADE Technology (through occt-wasm), Manifold, MediaPipe, Delaunator, Constrainautor, robust-predicates and the lettering fonts. Their licences are in `licenses/`.
