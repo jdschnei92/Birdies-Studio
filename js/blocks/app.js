@@ -1,10 +1,13 @@
 // Building Blocks: draw on any flat side, pull it, draw on that. Screens, tools and the list of steps.
-import { uid, clamp } from '../geo.js';
+import { SHAPES, bounds, clamp, copies, flatten, pathD, uid } from '../geo.js';
 import { toSTL } from '../cutter.js';
 import { Scene } from './scene.js';
 import { icon } from './icons.js';
 import * as S from './sketch.js';
 import { STARTERS } from './starters.js';
+import { AX, backArrow, gizmo, patternMarks } from './handles.js';
+import { BED as BEDF, HOLES, add, app as thru3, cross, dir, dot, frameOf, matrix, mul, patFrame, qAxis, qMul, repeats, seat, tall, turnOf, twistOf, unit, wayOf } from './place.js';
+import { FONTS, PICS, cleanText, loadFonts, textLoops } from '../text.js';
 
 const $ = (id) => document.getElementById(id);
 const COLORS = ['#ff4f70', '#ffc400', '#2a9df4', '#19a974', '#8a4fd6', '#ff7a2f', '#f4f1ea', '#3a3f4b'];
@@ -39,6 +42,11 @@ function slider(label, val, min, max, st, set, { unit = 'mm', end = commit } = {
 }
 const options = (label, val, list, set, n = list.length) => h('div', { class: 'f' }, label && h('b', {}, label), h('div', { class: 'opts', style: `--n:${n}`, role: 'group', 'aria-label': label || 'Choose' },
   list.map(([k, name, ic]) => h('button', { class: k === val ? 'on' : '', 'aria-pressed': String(k === val), html: ic ? icon(ic) : '', onclick: () => set(k) }, h('span', {}, name)))));
+/** A number to type, or to nudge with the buttons. */
+function num(label, val, st, set, { unit: u = 'mm', color, min = -400, max = 400 } = {}) {
+  const go = (v) => { if (Number.isFinite(v)) set(clamp(v, min, max)); }, by = (d) => () => go((Math.round(val / st + d * 1e-6) + d) * st);
+  return h('div', { class: 'num' }, h('b', {}, color && h('i', { style: `background:${color}` }), label), h('span', {}, btn('minus', '', by(-1), '', { 'aria-label': `${label}, less` }), h('input', { type: 'number', inputmode: 'decimal', step: 'any', value: fmt(val) === '-0' ? '0' : fmt(val), 'aria-label': `${label}, typed`, onchange: (e) => go(e.target.value === '' ? val : +e.target.value) }), h('small', {}, u), btn('plus', '', by(1), '', { 'aria-label': `${label}, more` })));
+}
 const note = (t, cls) => h('p', { class: cls }, t);
 let toastT = 0;
 function toast(t) { $('toast').textContent = t; $('toast').classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => $('toast').classList.remove('on'), 3400); }
@@ -55,6 +63,7 @@ const store = {
 };
 /** P is the build being worked on: { id, name, color, feats: [steps], th: { step id: picture }, thumb }. */
 let P = null, act = null, sel = null, arm = '', sk = null, bd = null, hist = [], hi = -1, S3 = null, moreOpen = false, snapOn = store.get('snap', true), prop = '';
+let mode = 'move', gz = null, placing = null, together = true, word = { font: 'round' }; // handles shown, the drag going on, the shape waiting for its spot, patterns move as one, the letters last used
 let results = [], cur = null; // what the modeller said about each step, and the model on screen
 let saveT = 0;
 function save(now) {
@@ -80,7 +89,7 @@ async function go(d) {
   const w = hist[hi];
   Object.assign(P, JSON.parse(w.s));
   S3.color(P.color);
-  sel = null; arm = ''; save(); heads();
+  sel = null; arm = ''; dropPlacing(); S3.setTool(null); save(); heads();
   const i = P.feats.findIndex((f) => f.id === w.act);
   if (sk) { if (w.sk && i === sk.i) { sk.sel = null; return changed(true); } leaveSketch(); }
   closeBoard();
@@ -128,7 +137,7 @@ function build() {
         if (p !== P || !P) break;
         r.steps.forEach((s, i) => { results[i] = { ...s, id: feats[i].id }; });
         cur = r.model;
-        if (!again) { S3.setModel(cur); lights(); size(); }
+        if (!again && !gz) { S3.setModel(cur); preview(); lights(); size(); }
       } catch (e) { console.error(e); toast('Something went wrong. Try undo.'); }
     } while (again);
     building = null; busy(false);
@@ -140,8 +149,8 @@ const resultOf = (id) => results.find((r) => r.id === id) || {};
 function update() { panel(); tools(); story(); lights(); return build(); }
 
 // ---------- steps ----------
-const NAMES = { draw: 'Drawing', face: 'Push or pull', solid: 'Shape', round: 'Round', hollow: 'Hollow', lid: 'Lid', mirror: 'Mirror' };
-const ICONS = { draw: 'draw', face: 'pull', solid: 'solid', round: 'roundE', hollow: 'hollow', lid: 'lid', mirror: 'mirror' };
+const NAMES = { draw: 'Drawing', face: 'Push or pull', solid: 'Shape', part: 'Moved part', round: 'Round', hollow: 'Hollow', lid: 'Lid', mirror: 'Mirror' };
+const ICONS = { draw: 'draw', face: 'pull', solid: 'solid', part: 'part', round: 'roundE', hollow: 'hollow', lid: 'lid', mirror: 'mirror' };
 /** Gather what the handles need for the step being changed: its page and the model before it. */
 async function prepare() {
   const f = F(), id = act?.id;
@@ -150,6 +159,7 @@ async function prepare() {
   if (f.t === 'draw' || f.t === 'solid') { const pg = await engine.call('page', fs, f.on); if (act?.id !== id) return; act.page = pg.err ? null : pg; }
   if (f.t === 'draw' && act.page) { const cs = (await engine.call('cells', fs, f.on, f.paths, f.picks)).filter((c) => c.on); if (act?.id !== id) return; act.cells = cs; const big = cs.sort((a, b) => b.area - a.area)[0]; act.mid = big ? big.at : [0, 0]; }
   if (f.t === 'round') { const r = await engine.call('build', fs); if (act?.id === id) act.base = r.model; }
+  if (movable(f)) await prepareMove(f, fs, id);
 }
 async function addStep(f) {
   if (act) await finish(true);
@@ -157,6 +167,7 @@ async function addStep(f) {
   P.feats.push(s);
   act = { id: s.id, fresh: true };
   sel = null; arm = ''; shut();
+  if (movable(s)) mode = 'move';
   await prepare();
   if (act?.id !== s.id) return s;
   await update();
@@ -165,10 +176,13 @@ async function addStep(f) {
 /** Done with the step on screen. Steps that do nothing are dropped. */
 async function finish(quiet) {
   if (!act) return;
+  await settled;
+  if (!act) return;
   const f = F(), id = act.id;
-  if (f && ((f.t === 'draw' && !f.paths.length) || (f.t === 'face' && !f.h && !f.thru))) P.feats = P.feats.filter((q) => q !== f);
+  if (f && ((f.t === 'draw' && !f.paths.length) || (f.t === 'face' && !f.h && !f.thru) || (f.t === 'part' && !f.u && !f.v && !f.z && !S.hasPat(f) && Math.abs(turnOf(f)[3]) > 0.99999))) P.feats = P.feats.filter((q) => q !== f);
   if (building) await building;
   if (act?.id !== id) return;
+  S3.setTool(null); S3.lightFaces(null, []);
   if (cur && P.feats.includes(f)) (P.th ||= {})[id] = S3.shot(108, true); // the build as this step left it
   act = null;
   commit();
@@ -190,16 +204,19 @@ function picture() {
 }
 async function edit(id) {
   if (sk) { leaveSketch(); }
-  closeBoard(); shut();
+  closeBoard(); shut(); dropPlacing();
   if (act?.id === id) return finish();
   if (act) await finish(true);
   sel = null; arm = '';
-  act = { id };
+  act = { id }; mode = 'move';
   await prepare();
   update();
 }
 async function removeStep() {
+  await settled;
+  if (!act) return;
   const id = act.id;
+  S3.setTool(null);
   P.feats = P.feats.filter((f) => f.id !== id);
   delete P.th?.[id];
   act = null; commit(); await update();
@@ -207,17 +224,20 @@ async function removeStep() {
 }
 
 // ---------- choosing on the model ----------
-const refFace = (i, p) => { const f = cur.faces[i]; return { p, n: f.plane.n, ...(f.k && { k: f.k }) }; };
+const refFace = (i, p, m = cur) => { const f = m.faces[i]; return { p, n: f.plane.n, ...(f.k && { k: f.k }) }; };
 const refEdge = (m, i) => { const e = m.edges[i]; return { p: e.p, k: e.k }; };
 const HINTS = {
-  draw: 'Tap a flat side to draw on it, or tap the table', pull: 'Tap a flat side to push or pull it', round: 'Tap an edge to round it', hollow: 'Tap the side that should be open', mirror: 'Tap the flat side to mirror across', solid: 'Tap where it should go', board: 'Tap a flat side, or the table, to stand the page on',
+  draw: 'Tap a flat side to draw on it, or tap the table', pull: 'Tap a flat side to push or pull it', round: 'Tap an edge to round it', hollow: 'Tap the side that should be open', mirror: 'Tap the flat side to mirror across', place: 'Tap where it should go', board: 'Tap a flat side, or the table, to stand the page on',
 };
 async function setArm(k) {
   if (act) await finish(true);
+  dropPlacing();
   sel = null; arm = arm === k ? '' : k; panel(); tools(); lights(); notes();
 }
 async function tap(e) {
   const reach = touchy(e) ? 20 : 11;
+  if (placing) return putDown(e);
+  if (act && F()?.t === 'part' && act.pieces?.length > 1) { const q = S3.face(e, act.base); if (q) { act.mate = act.base.faces[q.i].s; panel(); return lights(); } }
   if (act && F()?.t === 'round' && act.base) { // tapping more edges adds them, tapping again takes them off
     const f = F(), i = S3.edge(e, act.base, reach);
     if (i >= 0) {
@@ -247,14 +267,24 @@ async function tap(e) {
   }
   const i = S3.edge(e, cur, touchy(e) ? 14 : 8);
   if (i >= 0) sel = { k: 'edge', i, ref: refEdge(cur, i) };
-  else if (flat) sel = { k: 'face', i: face.i, ref: refFace(face.i, face.p) };
-  else if (face) { sel = null; toast('That side is curved. Tap a flat side or an edge.'); } else sel = null;
+  else if (face) sel = { k: flat ? 'face' : 'part', i: face.i, p: face.p, s: cur.faces[face.i].s, ...(flat && { ref: refFace(face.i, face.p) }) };
+  else sel = null;
+  const me = sel;
   update();
+  if (!me?.p) return;
+  const own = await engine.call('owner', P.feats, me.p);
+  if (sel === me) { sel.own = own; panel(); }
 }
-const BEDF = { o: [0, 0, 0], x: [1, 0, 0], y: [0, 1, 0], n: [0, 0, 1] };
 let hover = -1;
 /** What is lit up: the chosen side, or the edges being rounded. */
-function lights() { if (!S3) return; S3.lightFace(cur, sel?.k === 'face' && !sk && sel.i < (cur?.faces.length || 0) ? sel.i : -1); overlay(); }
+function lights() {
+  if (!S3) return;
+  const of = (m, k) => m.faces.flatMap((f, i) => (f.s === k ? [i] : [])), f = act && F();
+  if (f?.t === 'part' && act.base && act.mate !== undefined && mode === 'move') S3.lightFaces(act.base, of(act.base, act.mate));
+  else if (sel?.k === 'part' && cur) S3.lightFaces(cur, of(cur, sel.s));
+  else S3.lightFace(cur, sel?.k === 'face' && !sk && sel.i < (cur?.faces.length || 0) ? sel.i : -1);
+  overlay();
+}
 
 // ---------- lines and handles drawn over the 3D view ----------
 const path3 = (pts, close) => { let d = '', on = false; for (let i = 0; i < pts.length; i += 3) { const [x, y, z] = S3.project(pts.slice(i, i + 3)); if (z > 1) { on = false; continue; } d += `${on ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`; on = true; } return d + (close && d ? 'Z' : ''); };
@@ -267,8 +297,7 @@ function axis() {
   const f = act && F();
   if (!f) return null;
   if (f.t === 'face' && !f.thru) return { o: f.f.p, n: f.f.n, v: f.h, set: (v) => { f.h = v; } };
-  if (f.t === 'draw' && act.page && f.how !== 'spin' && !f.thru) return { o: on3(act.page.frame, act.mid || [0, 0]), n: act.page.frame.n, v: f.h, set: (v) => { f.h = act.page.where === 'bed' && f.op !== 'cut' ? Math.max(0.5, v) : v; } };
-  if (f.t === 'solid' && act.page && 'h' in f.d && !f.thru) { const s = f.op === 'cut' || HOLE[f.k] ? -1 : 1, o = on3(act.page.frame, [f.u, f.v]); return { o, n: act.page.frame.n.map((v) => v * s), v: f.d.h, set: (v) => { f.d.h = Math.max(1, v); } }; }
+  if (f.t === 'draw' && act.page && f.how !== 'spin' && !f.thru) return { o: on3(act.page.frame, act.mid || [0, 0]), n: act.page.frame.n, v: f.h, set: (v) => { f.h = act.page.where === 'bed' ? Math.max(0.5, v) : v; } };
   return null;
 }
 function overlay() {
@@ -281,7 +310,9 @@ function overlay() {
     if (f?.t === 'round' && act.base) for (const e of act.base.edges) if (f.e !== 'all' && f.e.some((r) => Math.hypot(...r.p.map((v, j) => v - e.p[j])) < 0.01)) s += `<path class="e" d="${path3(e.pts)}"/>`;
     if (f?.t === 'draw' && act.page && act.cells) s += `<path class="sk" d="${act.cells.flatMap((c) => c.loops.map((l) => path3(l.flatMap((p) => on3(act.page.frame, p)), true))).join('')}"/>`;
   }
-  const A = $('arrow'), Z = $('size'), M = $('mv');
+  if (!sk && movable(f)) s += handles(f);
+  if (!sk && f?.t === 'draw' && act.page && f.back !== undefined && f.how === 'pull' && !f.thru) { const w = -(Math.sign(f.h) || 1), n = act.page.frame.n; s += backArrow(S3, on3(act.page.frame, act.mid || [0, 0], w * f.back), n.map((v) => v * w)); }
+  const A = $('arrow'), Z = $('size');
   let show = false;
   if (ax) {
     const p0 = S3.project(ax.o), tip = ax.o.map((v, i) => v + ax.n[i] * ax.v), p1 = S3.project(tip), unitP = S3.project(tip.map((v, i) => v + ax.n[i])), dx = unitP[0] - p1[0], dy = unitP[1] - p1[1], l = Math.hypot(dx, dy) || 1, out = ax.v < 0 ? -1 : 1;
@@ -294,9 +325,6 @@ function overlay() {
     if (document.activeElement !== $('sizeV')) $('sizeV').value = fmt(Math.abs(ax.v));
   }
   A.hidden = !show; Z.hidden = !show || !!ax.start;
-  const mv = f?.t === 'solid' && act.page && !sk;
-  M.hidden = !mv;
-  if (mv) { const p = S3.project(on3(act.page.frame, [f.u, f.v])); M.style.transform = `translate(${clamp(p[0], 26, S3.w - 26)}px,${clamp(p[1] + (HOLE[f.k] ? 0 : 30), 26, S3.h - 26)}px)`; }
   $('over').innerHTML = s;
   if (sk) drawPage();
 }
@@ -333,29 +361,423 @@ function dragArrow(e) {
 }
 /** Keep the panel's own slider for the same size in step with the arrow. */
 function sync() { const a = axis(), r = $('panel').querySelector('.main input[type=range]'), n = $('panel').querySelector('.main input[type=number]'); if (a && r) { const v = +r.min > 0 ? Math.abs(a.v) : a.v; r.value = v; n.value = fmt(v); r.style.setProperty('--v', clamp((v - r.min) / (r.max - r.min), 0, 1) * 100 + '%'); } }
-function dragMove(e) {
+// ---------- moving, turning and sizing ----------
+// Ready-made shapes and whole parts share these handles. A shape sits on its page at u, v, lifted by z and turned by q.
+const movable = (f) => f?.t === 'solid' || f?.t === 'part';
+const isHole = (f) => HOLES.has(f.k);
+const hasMid = (p) => p?.k === 'circle' || p?.k === 'mirror';
+const mat3 = (f) => matrix(f);
+let settled = Promise.resolve();
+
+/** Part of a model, as a model of its own. */
+function pick3(m, keep) {
+  const faces = m.faces.filter((f) => keep(f.s)), idx = new Uint32Array(faces.reduce((n, f) => n + f.n, 0)), out = [];
+  let at = 0;
+  for (const f of faces) { idx.set(m.idx.subarray(f.a, f.a + f.n), at); out.push({ ...f, a: at }); at += f.n; }
+  const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+  for (const i of idx) for (let k = 0; k < 3; k++) { const v = m.pos[i * 3 + k]; if (v < b[k]) b[k] = v; if (v > b[k + 3]) b[k + 3] = v; }
+  return faces.length ? { pos: m.pos, nor: m.nor, idx, faces: out, edges: m.edges.filter((e) => keep(e.s)), box: b } : null;
+}
+const pieceBoxes = (m) => (m ? [...new Set(m.faces.map((f) => f.s))].map((s) => ({ s, b: pick3(m, (k) => k === s).box })) : []);
+async function getTool(f, id) {
+  const t = await engine.call('shape', f.k, f.d, f.op, f.way);
+  if (act?.id === id) act.tool = { ...t, d: { ...f.d }, k: f.k, op: f.op };
+}
+/** Everything the handles need: the build without this step, and the shape on its own. */
+async function prepareMove(f, fs, id) {
+  const [r, i] = await Promise.all([engine.call('build', fs), f.t === 'part' && engine.call('part', fs, f)]);
+  if (act?.id !== id) return;
+  let base = r.model;
+  if (f.t === 'part') {
+    act.page = base && i >= 0 ? { frame: BEDF, where: 'bed', lines: [] } : null;
+    act.tool = act.page && pick3(base, (s) => s === i); base = base && pick3(base, (s) => s !== i);
+  } else { await getTool(f, id); if (act?.id !== id) return; }
+  act.base = base; act.pieces = pieceBoxes(base);
+  if (f.t === 'part' && act.pieces.length) { const g = [f.c[0] + f.u, f.c[1] + f.v], far = ({ b }) => Math.hypot((b[0] + b[3]) / 2 - g[0], (b[1] + b[4]) / 2 - g[1]); act.mate = [...act.pieces].sort((a, b) => far(a) - far(b))[0].s; }
+  if (act.page && f.z === undefined) { // just put down
+    const c = faceMid();
+    if (c && snapOn && !act.placed) { if (Math.abs(f.u - c[0]) < 2.5) f.u = c[0]; if (Math.abs(f.v - c[1]) < 2.5) f.v = c[1]; }
+    f.z = isHole(f) ? 0 : restZ(f);
+  }
+}
+const faceBox = () => (act.page?.lines.length ? S.box(act.page.lines.map((l) => ({ c: false, s: l[0], g: l.slice(1).map((p) => ({ t: 'L', p })) }))) : null);
+const faceMid = () => { const b = faceBox(); return b && [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]; };
+/** Stretches the preview to the size wanted now, until the modeller has made it again. */
+function stretch(f) {
+  const t = act.tool;
+  if (f.t === 'part' || !t.d) return [1, 1, 1];
+  const x = f.d.w / t.d.w;
+  return [x, f.d.d ? f.d.d / t.d.d : x, tall(f.k, f.d) / tall(t.k, t.d)];
+}
+/** The shape's bounds along its page, as if it stood at 0, 0 without being lifted, and whether it rests on something flat. */
+function sizes(f) {
+  const key = JSON.stringify([f.d, f.q, f.r, f.op, f.way, f.c]);
+  if (act.sizes?.key === key && act.sizes.of === act.tool) return act.sizes;
+  const m = seat({ ...f, u: 0, v: 0, z: 0 }), k = stretch(f), { pos, idx } = act.tool, n = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity], z = new Map();
+  const at = (i) => thru3(m, [pos[i * 3] * k[0], pos[i * 3 + 1] * k[1], pos[i * 3 + 2] * k[2]]);
+  for (const i of idx) { if (z.has(i)) continue; const p = at(i); z.set(i, p); for (let a = 0; a < 3; a++) { if (p[a] < n[a]) n[a] = p[a]; if (p[a] > n[a + 3]) n[a + 3] = p[a]; } }
+  let area = 0;
+  for (let i = 0; i < idx.length; i += 3) { const [a, b, c] = [0, 1, 2].map((j) => z.get(idx[i + j])); if (Math.max(a[2], b[2], c[2]) < n[2] + 0.02) area += Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / 2; }
+  return (act.sizes = { key, of: act.tool, b: n, flat: area > 1 });
+}
+/** The lift at which a shape rests on its page. Round or tilted ones sink in a little, so that they hold on. */
+function restZ(f) {
+  const { b, flat } = sizes(f), on = act.page.where;
+  return -b[2] - (on === 'bed' ? 0 : on === 'spot' ? Math.min(1.5, (b[5] - b[2]) * 0.3) : flat ? 0 : 0.5);
+}
+const resting = (f) => !isHole(f) && f.op !== 'cut' && wayOf(f) === 1 && Math.abs((f.z || 0) - restZ(f)) < 0.05;
+/** Where every copy sits, for the preview. */
+function places(f) {
+  const k = stretch(f), m = mul(mat3(act.page.frame), mul(seat(f), [k[0], 0, 0, 0, 0, k[1], 0, 0, 0, 0, k[2], 0]));
+  return repeats(f.pat, patFrame(f.on, act.page.frame)).map((r) => mul(r, m));
+}
+function preview() {
+  const f = act && F();
+  if (!movable(f) || !act.tool || !act.page || sk) { if (!placing) S3.setTool(null); return; }
+  S3.setTool(act.tool, places(f), isHole(f) || f.op === 'cut' ? 'ghost' : gz?.on ? 'on' : 'off');
+}
+/** Put the build without this shape on screen, and let the shape itself follow the pointer. */
+function holdOn() { if (gz.on) return; gz.on = true; S3.setModel(act.base); S3.lightFace(null, -1); $('over').classList.add('held'); }
+function live() { preview(); overlay(); }
+/** A change is finished: carry along the steps made on this one, note it for undo, and build. */
+function placed(was, again) {
+  const f = F(), i = at(), id = act.id, now = structuredClone(f);
+  if (f.t === 'solid' && again) getTool(f, id).then(() => { if (act?.id === id && !gz) live(); });
+  settled = settled.then(async () => {
+    if (P?.feats[i] !== f) return;
+    if (P.feats.length > i + 1 && JSON.stringify(was) !== JSON.stringify(now)) {
+      const l = await engine.call('shift', [...P.feats.slice(0, i), was, ...P.feats.slice(i + 1)], i, now);
+      if (P?.feats[i] !== f) return;
+      P.feats = [...P.feats.slice(0, i + 1), ...l];
+    }
+    commit();
+  }).catch((e) => console.error(e));
+  panel(); live();
+  return build();
+}
+/** Change the shape from the panel. */
+function change(fn, again) {
+  const f = F(), was = structuredClone(f), sat = resting(f);
+  fn(f);
+  if (sat && f.op !== 'cut') f.z = restZ(f);
+  return placed(was, again);
+}
+const setTurn = (f, q) => { f.q = q; delete f.r; };
+const axesOf = () => [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+
+// ---------- picking a spot ----------
+/** What a tap means as a place to stand: a flat side, a spot on a curved one, or the table. */
+function spotAt(e, model) {
+  const q = model && S3.face(e, model), g = (v) => (snapOn ? Math.round(v) : v);
+  if (q) {
+    const pl = model.faces[q.i].plane;
+    if (!pl) { const n = unit(q.n), fr = frameOf(n, 0); return { on: { spot: { ...fr, o: q.p } }, u: 0, v: 0, frame: { ...fr, o: q.p } }; }
+    const fr = frameOf(pl.n, pl.d), d = add(q.p, fr.o, -1);
+    return { on: refFace(q.i, q.p, model), u: g(dot(d, fr.x)), v: g(dot(d, fr.y)), frame: fr };
+  }
+  const t = S3.onPage(e, BEDF);
+  return t && Math.max(...t.map(Math.abs)) <= 110 ? { on: 'bed', u: g(t[0]), v: g(t[1]), frame: BEDF } : null;
+}
+/** She picked a shape: it goes where she already tapped, onto an empty table, or waits for a tap. */
+async function pickUp(p) {
+  shut();
+  const s = sel;
+  if (s?.p) { // a side is picked: right there
+    const pl = cur.faces[s.i].plane, fr = pl && frameOf(pl.n, pl.d), d = pl && add(s.p, fr.o, -1);
+    if (pl) return putAt(p, { on: s.ref, u: Math.round(dot(d, fr.x)), v: Math.round(dot(d, fr.y)) });
+  }
+  if (!P.feats.length) { if (HOLES.has(p.k)) { toast('Make something first, then it can have a hole.'); return tools(); } return putAt(p, { on: 'bed', u: 0, v: 0 }); }
+  sel = null; arm = ''; placing = p;
+  panel(); tools(); lights(); notes();
+  const t = await engine.call('shape', p.k, p.d, undefined);
+  if (placing === p) p.tool = t;
+}
+async function putAt({ k, d, thru }, { on, u, v }) {
+  await addStep({ t: 'solid', k, on, u, v, d, ...(thru && { thru }) });
+  commit();
+}
+function dropPlacing() { if (!placing) return; placing = null; S3?.setTool(null); if (act) preview(); notes(); }
+function hoverPlace(e) {
+  const q = spotAt(e, placing.move ? act?.base : cur), t = placing.tool;
+  if (!q || !t || (HOLES.has(placing.k) && q.on === 'bed')) return S3.setTool(null);
+  S3.setTool(t, [mul(mat3(q.frame), seat({ k: placing.k, d: placing.d, op: placing.op, way: placing.way, q: placing.q, u: q.u, v: q.v, z: placing.z || 0 }))], 'ghost');
+}
+function putDown(e) {
+  const p = placing, q = spotAt(e, p.move ? act?.base : cur);
+  if (!q) return;
+  if (q.on === 'bed' && HOLES.has(p.k)) return toast('Tap on your build.');
+  dropPlacing();
+  if (!p.move) return putAt(p, q);
+  const f = F(), id = act.id, was = structuredClone(f), sat = resting(f);
+  Object.assign(f, { on: q.on, u: q.u, v: q.v });
+  if (f.on === 'bed' && f.way && f.way !== 'out') { f.way = 'out'; getTool(f, id); }
+  if (S.hasPat(f)) delete f.pat; // its middle belonged to the old side
+  engine.call('page', before(), f.on).then((pg) => { if (act?.id !== id || pg.err) return; act.page = pg; if (sat) f.z = restZ(f); placed(was); });
+}
+const placePanel = () => [h('div', { class: 'head' }, h('h2', {}, (HOLE[placing.k] || SOLID[placing.k])[0])), note(placing.move ? 'Tap the new spot.' : 'Tap where it should go. It lands flat on the side you tap.'), btn('', 'Never mind', () => { dropPlacing(); update(); }, 'big alt')];
+/** Pick up everything that belongs to the part that was tapped. */
+async function movePart() {
+  const { p, s, own } = sel, last = P.feats[P.feats.length - 1];
+  if (own?.again && last.t === 'part') return edit(last.id);
+  const b = pick3(cur, (k) => k === s).box;
+  await addStep({ t: 'part', on: 'bed', at: p, c: [0, 1, 2].map((i) => (b[i] + b[i + 3]) / 2), u: 0, v: 0, z: 0 });
+  commit();
+}
+
+// ---------- lining up ----------
+/** Boxes on the page that a shape can line up with. */
+function mates(f) {
+  const w = act.page.where;
+  if (w === 'face') { const b = faceBox(); return b ? [b] : []; }
+  return w === 'bed' ? [...act.pieces.map(({ b }) => [b[0], b[1], b[3], b[4]]), [0, 0, 0, 0]] : [];
+}
+/** Click a move level with something nearby. Leaves the lines to show in gz.guides. */
+function lineUp(f, T, u, v) {
+  const b = sizes(f).b, near = 8 / S3.perMm(act.page.frame.o), out = [u, v];
+  gz.guides = [];
+  [0, 1].forEach((i) => {
+    const at = out[i], mine = [b[i] + at, (b[i] + b[i + 3]) / 2 + at, b[i + 3] + at];
+    let best = near, hit = null;
+    for (const t of T) {
+      const mid = (t[i] + t[i + 2]) / 2, dotty = t[0] === t[2];
+      for (const [a, z] of dotty ? [[1, mid]] : [[1, mid], [0, t[i]], [2, t[i + 2]], [0, t[i + 2]], [2, t[i]]]) { const d = Math.abs(mine[a] - z) + (a === 1 ? 0 : 0.01); if (d < best) { best = d; hit = { to: z, by: z - mine[a], t }; } }
+    }
+    if (hit) { out[i] = at + hit.by; const j = 1 - i; gz.guides.push({ i, to: hit.to, a: Math.min(hit.t[j], b[j] + out[j]) - 6, z: Math.max(hit.t[j + 2], b[j + 3] + out[j]) + 6 }); } else out[i] = Math.round(at);
+  });
+  return out;
+}
+
+// ---------- dragging the handles ----------
+/** Follow one pointer from here until it lets go. */
+function track(e, el, move, up) {
+  try { el.setPointerCapture(e.pointerId); } catch { /* gone already */ }
+  const id = e.pointerId, on = (m) => { if (m.pointerId === id) move(m); };
+  const off = (m) => { if (m.pointerId !== id) return; el.removeEventListener('pointermove', on); el.removeEventListener('pointerup', off); el.removeEventListener('pointercancel', off); up(m); };
+  el.addEventListener('pointermove', on); el.addEventListener('pointerup', off); el.addEventListener('pointercancel', off);
+}
+function letGo(was, again) {
+  const moved = gz?.on;
+  gz = null; $('over').classList.remove('held');
+  if (moved && act) placed(was, again); else live();
+}
+const midOf = (f) => { const { b } = sizes(f); return on3(act.page.frame, [(b[0] + b[3]) / 2 + f.u, (b[1] + b[4]) / 2 + f.v], (b[2] + b[5]) / 2 + (f.z || 0)); };
+/** Slide a shape. In one piece, its pattern's middle goes along. */
+function slideTo(f, was, u, v) {
+  f.u = clamp(u, -400, 400); f.v = clamp(v, -400, 400);
+  if (hasMid(was.pat) && together && !f.on.spot) f.pat = { ...was.pat, cx: (was.pat.cx || 0) + f.u - was.u, cy: (was.pat.cy || 0) + f.v - was.v };
+}
+function grabHandle(e) {
+  const g = e.target.closest?.('[data-g]')?.dataset.g, f = act && F();
+  if (g === 'b0' && f?.t === 'draw') return grabBack(e, f);
+  if (!g || !movable(f) || gz || e.button) return;
+  e.preventDefault(); document.activeElement?.blur?.();
+  gz = { g };
+  const was = structuredClone(f), fr = act.page.frame, axes = [fr.x, fr.y, fr.n], c = midOf(f), sat = resting(f), el = $('over'), i = +g[1];
+  const fine = (v) => (snapOn ? Math.round(v) : Math.round(v * 10) / 10);
+  if (g[0] === 'm') {
+    const a0 = S3.along(e, c, axes[i]), T = mates(f);
+    return track(e, el, (m) => {
+      const a = S3.along(m, c, axes[i]);
+      if (a === null || a0 === null) return;
+      holdOn();
+      const d = fine(a - a0);
+      if (i === 2) { let z = (was.z || 0) + d; const r = restZ(f); if (snapOn && Math.abs(z - r) < 1.2) z = r; f.z = clamp(z, -400, 400); } else {
+        let to = [was.u, was.v]; to[i] += snapOn ? a - a0 : d;
+        if (snapOn) { const l = lineUp(f, T, ...to); to[i] = l[i]; to[1 - i] = i ? was.u : was.v; gz.guides = gz.guides.filter((q) => q.i === i); }
+        slideTo(f, was, ...to);
+      }
+      gz.label = `${fmt([f.u - was.u, f.v - was.v, (f.z || 0) - (was.z || 0)][i])} mm`;
+      live();
+    }, () => letGo(was));
+  }
+  if (g[0] === 'r') {
+    const local = axesOf()[i], n = axes[i], q0 = turnOf(f), a0 = twistOf(q0, local), side = [axes[(i + 1) % 3], axes[(i + 2) % 3]], p0 = S3.project(c), face = dot(n, S3.toCam(c));
+    const pr = { o: c, x: side[0], y: side[1], n }, start = S3.onPage(e, pr), px = S3.perMm(c);
+    // edge on, a ring looks like a line: then dragging along it turns it
+    const sx = e.clientX, sy = e.clientY, r = S3.r.domElement.getBoundingClientRect(), arm3 = [sx - r.left - p0[0], sy - r.top - p0[1]], flat = Math.abs(face) < 0.3 || !start;
+    const e1 = S3.project(add(c, side[0])), e2 = S3.project(add(c, side[1])), ax2 = [[e1[0] - p0[0], e1[1] - p0[1]], [e2[0] - p0[0], e2[1] - p0[1]]];
+    let tan = null, R = 1;
+    if (flat) { // direction the near side of the ring runs in on screen
+      const cam = S3.toCam(c), k = [dot(cam, side[0]), dot(cam, side[1])], l = Math.hypot(...k) || 1; R = Math.max(40, Math.hypot(...arm3), 66);
+      tan = [(-k[1] / l) * ax2[0][0] + (k[0] / l) * ax2[1][0], (-k[1] / l) * ax2[0][1] + (k[0] / l) * ax2[1][1]]; const t = Math.hypot(...tan) || 1; tan = tan.map((v) => v / t);
+    }
+    void px;
+    return track(e, el, (m) => {
+      let d;
+      if (flat) d = (((m.clientX - sx) * tan[0] + (m.clientY - sy) * tan[1]) / R) * (180 / Math.PI);
+      else { const q = S3.onPage(m, pr); if (!q) return; d = ((Math.atan2(q[1], q[0]) - Math.atan2(start[1], start[0])) * 180) / Math.PI; }
+      holdOn();
+      let a = a0 + d; const click = Math.round(a / 45) * 45;
+      a = snapOn && Math.abs(a - click) < 6 ? click : Math.round(a);
+      setTurn(f, qMul(qAxis(local, a - a0), q0));
+      if (sat) f.z = restZ(f);
+      gz.label = `${Math.round(twistOf(f.q, local))}°`; gz.click = a === click;
+      live();
+    }, () => letGo(was));
+  }
+  if (g === 'c') { // a corner: everything grows together
+    const o = S3.project(c), r = S3.r.domElement.getBoundingClientRect(), far = (m) => Math.hypot(m.clientX - r.left - o[0], m.clientY - r.top - o[1]), d0 = Math.max(8, far(e));
+    return track(e, el, (m) => {
+      holdOn();
+      let k = clamp(far(m) / d0, 0.05, 20); const w = Math.max(1, snapOn ? Math.round(was.d.w * k) : +(was.d.w * k).toFixed(1));
+      k = w / was.d.w;
+      for (const q of Object.keys(f.d)) f.d[q] = q === 'w' ? w : Math.max(0.5, +(was.d[q] * k).toFixed(2));
+      if (sat) f.z = restZ(f);
+      gz.label = ['w', 'd', 'h'].filter((q) => q in f.d && !(q === 'h' && f.thru)).map((q) => fmt(f.d[q])).join(' × ') + ' mm';
+      live();
+    }, () => letGo(was, true));
+  }
+  if (g[0] === 's') { // a side: one way only
+    const k = g[1], up = wayOf(f) || 1, a = unit(dir(mul(mat3(fr), seat(f)), k === 'w' ? [1, 0, 0] : k === 'd' ? [0, 1, 0] : [0, 0, up])), a0 = S3.along(e, c, a), by = k === 'h' && wayOf(f) ? 1 : 2;
+    return track(e, el, (m) => {
+      const q = S3.along(m, c, a);
+      if (q === null || a0 === null) return;
+      holdOn();
+      f.d[k] = Math.max(1, fine(was.d[k] + (q - a0) * by));
+      if (sat) f.z = restZ(f);
+      gz.label = `${fmt(f.d[k])} mm`;
+      live();
+    }, () => letGo(was, true));
+  }
+  // the middle of a pattern, or its mirror line
+  const pf = patFrame(f.on, fr);
+  track(e, el, (m) => {
+    const q = S3.onPage(m, pf);
+    if (!q || Math.max(...q.map(Math.abs)) > 400) return;
+    holdOn();
+    if (g === 'pc') {
+      const spots = f.on.spot || f.on === 'bed' ? [[0, 0], ...act.pieces.map(({ b }) => [(b[0] + b[3]) / 2, (b[1] + b[4]) / 2])] : [faceMid()].filter(Boolean), near = 10 / S3.perMm(pf.o), hit = snapOn && spots.find((s) => S.dist(s, q) < near);
+      [f.pat.cx, f.pat.cy] = hit || q.map(fine);
+    } else { let a = (Math.atan2(q[1] - (f.pat.cy || 0), q[0] - (f.pat.cx || 0)) * 180) / Math.PI - (f.pat.way === 'ud' ? 0 : 90); a = snapOn ? Math.round(a / 15) * 15 : Math.round(a); f.pat.a = ((((a + 90) % 180) + 180) % 180) - 90; gz.label = `${f.pat.a}°`; }
+    live();
+  }, () => letGo(was));
+}
+/** The far end of a pull that reaches both ways. */
+function grabBack(e, f) {
   e.preventDefault();
-  const f = F(), M = $('mv'), fr = act.page.frame, p0 = S3.onPage(e, fr), u0 = f.u, v0 = f.v;
-  try { M.setPointerCapture(e.pointerId); } catch { /* gone already */ }
-  const mid = act.page.lines.length ? S.box(act.page.lines.map((l) => ({ c: false, s: l[0], g: l.slice(1).map((p) => ({ t: 'L', p })) }))) : [0, 0, 0, 0], c = [(mid[0] + mid[2]) / 2, (mid[1] + mid[3]) / 2];
-  const move = (m) => {
-    const p = S3.onPage(m, fr);
+  const s = Math.sign(f.h) || 1, n = act.page.frame.n.map((v) => -v * s), o = on3(act.page.frame, act.mid || [0, 0]), a0 = S3.along(e, o, n), b0 = f.back || 0, y0 = e.clientY;
+  track(e, $('over'), (m) => {
+    const a = S3.along(m, o, n), st = stepFor(), v = Math.max(0, Math.round((b0 + (a === null || a0 === null ? (m.clientY - y0) / 4 : a - a0)) / st) * st);
+    if (v === f.back || v > 400) return;
+    f.back = v; overlay(); build();
+  }, () => { commit(); panel(); });
+}
+/** Drag the shape itself: it slides along the side it is on. On a curved side it follows the curve. */
+function grabBody(e) {
+  if (gz) { e.stopPropagation(); return; }
+  const f = act && F();
+  if (!movable(f) || !act.tool || !act.page || sk || placing || e.button || e.isPrimary === false) return;
+  const hit = S3.onTool(e, act.base);
+  if (!hit) return;
+  e.stopPropagation(); document.activeElement?.blur?.();
+  if (!$('shelf').hidden) { shut(); tools(); }
+  gz = { g: 'body' };
+  const was = structuredClone(f), fr = act.page.frame, lift = dot(add(hit.p, fr.o, -1), fr.n), pr = { ...fr, o: add(fr.o, fr.n, lift) }, p0 = S3.onPage(e, pr), T = mates(f), one = S.hasPat(f) && !(together && hasMid(f.pat)) && !f.on.spot;
+  const [a, b, c, d] = one ? copies(f)[hit.c] || [1, 0, 0, 1] : [1, 0, 0, 1], Q = a * d - b * c;
+  track(e, $('three'), (m) => {
+    if (!gz.on && Math.hypot(m.clientX - e.clientX, m.clientY - e.clientY) < (touchy(e) ? 9 : 4)) return;
+    if (f.on.spot) {
+      const q = act.base && S3.face(m, act.base);
+      if (!q) return;
+      holdOn();
+      const n = unit(q.n), g = frameOf(n, 0); f.on = { spot: { ...g, o: q.p } }; f.u = f.v = 0;
+      act.page = { ...act.page, frame: f.on.spot };
+      return live();
+    }
+    const p = S3.onPage(m, pr);
     if (!p || !p0) return;
-    const q = [u0 + p[0] - p0[0], v0 + p[1] - p0[1]].map((v, i) => (snapOn && Math.abs(v - c[i]) < 2 ? c[i] : Math.round(v / stepFor()) * stepFor()));
-    if (q.some((v) => Math.abs(v) > 400)) return;
-    [f.u, f.v] = q; overlay(); build();
-  };
-  const up = () => { M.removeEventListener('pointermove', move); M.removeEventListener('pointerup', up); M.removeEventListener('pointercancel', up); commit(); };
-  M.addEventListener('pointermove', move); M.addEventListener('pointerup', up); M.addEventListener('pointercancel', up);
+    holdOn();
+    const x = p[0] - p0[0], y = p[1] - p0[1], to = [was.u + (d * x - c * y) / Q, was.v + (a * y - b * x) / Q];
+    slideTo(f, was, ...(snapOn ? lineUp(f, T, ...to) : to.map((v) => +v.toFixed(1))));
+    live();
+  }, (m) => { const moved = gz?.on; letGo(was); if (!moved && m.type === 'pointerup') tap(m); });
+}
+/** The handles, guide lines and size label for the shape being changed. */
+function handles(f) {
+  if (!act.page || !act.tool || placing) return '';
+  const fr = act.page.frame, { b } = sizes(f), c = midOf(f), ext = [0, 1, 2].map((i) => (b[i + 3] - b[i]) / 2), hole = isHole(f);
+  let s = '';
+  for (const g of gz?.guides || []) { const at = (v) => S3.project(on3(fr, g.i ? [v, g.to] : [g.to, v])), [p, q] = [at(g.a), at(g.z)]; s += `<path class="guide" d="M${p[0]} ${p[1]}L${q[0]} ${q[1]}"/>`; }
+  if (S.hasPat(f) && mode === 'move') s += patternMarks(S3, f.pat, patFrame(f.on, fr), Math.hypot(ext[0], ext[1]) + Math.hypot(f.u - (f.pat.cx || 0), f.v - (f.pat.cy || 0)));
+  const m = f.t === 'part' && mode === 'size' ? 'move' : mode;
+  s += gizmo(S3, { mode: m, c, fr, ext, W: mul(mat3(fr), seat(f)), d: f.d && { ...f.d, z: tall(f.k, f.d) }, up: wayOf(f), thru: f.thru });
+  if (gz?.label) { const p = S3.project(c), w = gz.label.length * 9 + 22, x = clamp(p[0], w / 2 + 4, S3.w - w / 2 - 4), y = clamp(p[1], 24, S3.h - 24); s += `<g transform="translate(${x.toFixed(1)} ${y.toFixed(1)})"><rect class="labb" x="${-w / 2}" y="-16" width="${w}" height="30" rx="12"${gz.click ? ' style="fill:#12875a"' : ''}/><text class="lab" y="5">${gz.label}</text></g>`; }
+  return s;
+}
+function movePanel(f) {
+  const out = [], part = f.t === 'part', hole = isHole(f), fr = act.page.frame, wall = Math.abs(fr.y[2]) > 0.5, spot = !!f.on.spot;
+  const m = part && mode === 'size' ? 'move' : mode;
+  out.push(h('div', { class: 'modes' }, options('', m, [['move', 'Move', 'mv'], ['turn', 'Turn', 'turn'], ...(part ? [] : [['size', 'Size', 'size']])], (k) => { mode = k; panel(); lights(); })));
+  const fall = () => { const id = act.id; engine.call('drop', before(), f, sizes(f).b[2]).then((r) => { if (act?.id !== id) return; if (r.err) return toast(r.err); if (Math.abs(r.z - (f.z || 0)) < 0.01) return toast('It is already resting.'); change((q) => { q.z = r.z; }); }); };
+  const drop = !hole && f.op !== 'cut' && btn('drop', 'Drop it', fall, 'big alt');
+  if (m === 'move') {
+    const o = part ? f.c : [0, 0, 0], keep = (fn) => (v) => { const was = structuredClone(f); fn(v); placed(was); };
+    if (!spot) out.push(num(wall ? 'Sideways' : 'Left and right', f.u + o[0], 1, keep((v) => slideTo(f, structuredClone(f), v - o[0], f.v)), { color: AX[0] }), num(wall ? 'Up and down' : 'Back and front', f.v + o[1], 1, keep((v) => slideTo(f, structuredClone(f), f.u, v - o[1])), { color: AX[1] }));
+    out.push(num(wall || spot ? 'In and out' : 'Up and down', f.z || 0, 1, keep((v) => { f.z = v; }), { color: AX[2] }));
+    const mid = faceMid();
+    out.push(h('div', { class: 'pairs' }, drop, !part && btn('spot', 'New spot', () => { const id = act.id; placing = { move: true, k: f.k, d: { ...f.d }, op: f.op, way: f.way, q: turnOf(f), z: f.z, tool: act.tool }; void id; S3.setModel(act.base); S3.setTool(null); panel(); overlay(); notes(); }, 'big alt'), mid && !spot && btn('center', 'Middle', () => { const was = structuredClone(f), c = hasMid(f.pat) && together ? [f.pat.cx || 0, f.pat.cy || 0] : [f.u, f.v]; slideTo(f, was, f.u + mid[0] - c[0], f.v + mid[1] - c[1]); placed(was); }, 'big alt')));
+    if (act.page.where === 'bed' && act.pieces.length && !hole) out.push(...linePanel(f));
+  }
+  if (m === 'turn') {
+    const q = turnOf(f), row = (label, i) => num(label, twistOf(q, axesOf()[i]), 15, (v) => change((g) => setTurn(g, qMul(qAxis(axesOf()[i], v - twistOf(q, axesOf()[i])), q))), { unit: '°', color: AX[i], min: -360, max: 360 });
+    out.push(row('Spin', 2), row('Tip front to back', 0), row('Tip side to side', 1), h('div', { class: 'pairs' }, btn('upright', 'Stand straight', () => change((g) => setTurn(g, [0, 0, 0, 1])), 'big alt'), drop));
+  }
+  if (m === 'size') for (const k of Object.keys(f.d)) if (!(k === 'h' && f.thru)) out.push(num(hole && k === 'h' ? 'Deep' : DIM[k], f.d[k], 1, (v) => change((g) => { g.d[k] = v; }, true), { color: k === 't' ? null : AX['wdh'.indexOf(k)], min: 0.5 }));
+  if (hole) out.push(options('', f.thru ? 't' : 'd', [['t', 'All the way through'], ['d', 'Part way']], (v) => change((g) => { g.thru = v === 't'; })));
+  else if (!part && act.base) out.push(options('', f.op === 'cut' ? 'cut' : 'add', [['add', 'Add on', 'addOn'], ['cut', 'Cut away', 'cutIn']], (v) => { const id = act.id, was = structuredClone(f); f.op = v === 'cut' ? 'cut' : undefined; f.way = v === 'cut' && f.on !== 'bed' ? 'in' : 'out'; f.z = 0; getTool(f, id).then(() => { if (act?.id !== id) return; if (!f.op) f.z = restZ(f); placed(was); }); }));
+  if (!hole && !part && act.base && f.on !== 'bed') out.push(wayPicker(wayOf(f), (v) => { const id = act.id, was = structuredClone(f); f.way = v; f.z = 0; getTool(f, id).then(() => { if (act?.id !== id) return; if (v === 'out' && !f.op) f.z = restZ(f); placed(was); }); }));
+  if (m === 'move') out.push(...patternPanel(f.pat, (k) => change((g) => { const n = newSolidPat(g, k); delete g.pat; Object.assign(g, n); }), (o) => change((g) => { g.pat = { ...g.pat, ...o }; }), spot));
+  return out;
+}
+/** Out of the side, into it, or both. */
+const wayPicker = (w, set) => { const up = act.page.frame.n[2] > 0.99; return options('Which way?', { 1: 'out', '-1': 'in', 0: 'both' }[w], [['out', up ? 'Up' : 'Out', 'arrow'], ['in', up ? 'Down' : 'In', 'arrowD'], ['both', 'Both ways', 'arrowB']], set); };
+/** Line up with another part: middles or edges, one tap each. */
+function linePanel(f) {
+  const t = act.pieces.find((q) => q.s === act.mate) || [...act.pieces].sort((a, b) => S.dist([(a.b[0] + a.b[3]) / 2, (a.b[1] + a.b[4]) / 2], midOf(f)) - S.dist([(b.b[0] + b.b[3]) / 2, (b.b[1] + b.b[4]) / 2], midOf(f)))[0], { b } = sizes(f);
+  const go = (i, k) => () => { const m = [f.u, f.v], mine = [b[i], (b[i] + b[i + 3]) / 2, b[i + 3]][k], to = [t.b[i], (t.b[i] + t.b[i + 3]) / 2, t.b[i + 3]][k], was = structuredClone(f); m[i] = to - mine; slideTo(f, was, ...m); placed(was); };
+  const row = (i, l) => h('div', { class: 'opts', style: '--n:3' }, l.map((n, k) => h('button', { onclick: go(i, k) }, n)));
+  return [h('div', { class: 'f' }, h('b', {}, act.pieces.length > 1 ? 'Line up with the part nearest' : 'Line up with the other part'), row(0, ['Left edges', 'Middles', 'Right edges']), h('div', { style: 'height:8px' }), row(1, ['Front edges', 'Middles', 'Back edges'])), f.t === 'part' && act.pieces.length > 1 ? note('The blue part is the one it lines up with. Tap another part to choose that instead.') : note('Parts that touch join into one.')].filter(Boolean);
+}
+
+// ---------- patterns ----------
+/** The same three choices for drawings and solid pieces. */
+function patternPanel(p, kind, set, spot) {
+  const k = p?.k || 'none', out = [options('Repeat', k, [['none', 'Just one', 'ball'], ...(spot ? [] : [['mirror', 'Mirror', 'mirror']]), ['circle', 'Around', 'circle'], ...(spot ? [] : [['row', 'Row', 'row']])], kind, spot ? 2 : 4)];
+  const many = (most) => num('How many', p.n, 1, (v) => set({ n: clamp(Math.round(v), 2, most) }), { unit: '', min: 2, max: most });
+  if (k === 'circle') out.push(many(24), !spot && num('Spiral', p.shrink || 0, 10, (v) => set({ shrink: v }), { unit: '%', min: 0, max: 80 }));
+  if (k === 'mirror') out.push(options('Mirror which way?', p.way, [['lr', 'Side to side', 'lr'], ['ud', 'Up and down', 'ud'], ['both', 'Both', 'both']], (way) => set({ way })));
+  if (k === 'row') out.push(many(12), num('Spacing', p.gap, 1, (gap) => set({ gap }), {}), options('', p.way, [['across', 'Across', 'across'], ['down', 'Up', 'ud']], (way) => set({ way }), 2));
+  if (hasMid(p) && !spot) out.push(options('When you drag it', together ? 'all' : 'one', [['all', 'All together'], ['one', 'Just one part']], (v) => { together = v === 'all'; panel(); }), note(k === 'circle' ? 'Drag the pink dot to change the middle.' : 'Drag the pink dot to move the mirror line, or the yellow one to turn it.'));
+  return out.filter(Boolean);
+}
+const lineWay = (p, second) => { const a = ((p.a || 0) * Math.PI) / 180; return (p.way === 'ud') !== !!second ? [Math.cos(a), Math.sin(a)] : [-Math.sin(a), Math.cos(a)]; };
+/** A new pattern round the middle, with the shape nudged off the middle if it is sitting right on it. */
+function makePat(k, old, c, at, w, d) {
+  const o = [...at];
+  if (hasMid(old)) c = [old.cx || 0, old.cy || 0];
+  if (k === 'none') return { at: o };
+  if (k === 'row') return { at: o, pat: { k, n: 3, gap: Math.max(1, Math.round(w * 1.25)), way: 'across' } };
+  const size = Math.max(w, d);
+  if (k === 'circle' && S.dist(at, c) < size * 0.3) o[1] = c[1] + d * 0.5;
+  if (k === 'mirror' && Math.abs(at[0] - c[0]) < w * 0.15) o[0] = c[0] + w * 0.6;
+  return { at: o, pat: k === 'circle' ? { k, n: 6, shrink: 0, cx: c[0], cy: c[1] } : { k, way: 'lr', cx: c[0], cy: c[1], a: 0 } };
+}
+function newSolidPat(f, k) {
+  const { b } = sizes(f), w = b[3] - b[0], d = b[4] - b[1], q = act.base?.box, c = f.on === 'bed' || f.on.spot ? (q ? [(q[0] + q[3]) / 2, (q[1] + q[4]) / 2] : [0, 0]) : faceMid() || [0, 0];
+  if (f.on.spot) return k === 'circle' ? { pat: { k, n: 6, shrink: 0, cx: c[0], cy: c[1] } } : {};
+  const o = f.t === 'part' ? f.c : [0, 0], r = makePat(k, f.pat, c, [f.u + o[0], f.v + o[1]], w, d), out = S.dist(r.at, [f.u + o[0], f.v + o[1]]) > 0.01;
+  // solid pieces on top of each other just look like one lump, so they start further out
+  if (out && k === 'circle') r.at[1] = c[1] + Math.max(w, d) * 1.2;
+  return { u: r.at[0] - o[0], v: r.at[1] - o[1], ...(r.pat && { pat: r.pat }) };
 }
 
 // ---------- the drawing page ----------
-async function startDraw(on) {
+async function startDraw(on, tool = 'shapes') {
   if (act) await finish(true);
   const s = { id: uid(), t: 'draw', on, paths: [], picks: null, how: 'pull', h: on === 'bed' ? 10 : on.board ? 10 : 5 };
   P.feats.push(s); act = { id: s.id, fresh: true };
   sel = null; arm = '';
-  return openSketch(P.feats.length - 1, 'shapes');
+  return openSketch(P.feats.length - 1, tool);
 }
 async function openSketch(i, tool) {
   const f = P.feats[i], pg = await engine.call('page', P.feats.slice(0, i), f.on);
@@ -364,7 +786,8 @@ async function openSketch(i, tool) {
   act = { ...act, id: f.id, page: pg };
   const L = pg.lines.map((l) => ({ c: false, s: l[0], g: l.slice(1).map((p) => ({ t: 'L', p })) }));
   sk = { i, page: pg.frame, where: pg.where, under: L, tool: tool || (f.paths.length ? 'move' : 'shapes'), sel: null, pen: [], cells: [], cur: null, drag: null, by: 3 };
-  shut(); setTool(sk.tool, true);
+  shut(); if (sk.tool === 'text') await textTool(true); else setTool(sk.tool, true);
+  if (!sk) return;
   await build();
   if (!sk) return;
   $('cv').setAttribute('hidden', ''); $('hint').textContent = '';
@@ -374,14 +797,16 @@ async function openSketch(i, tool) {
   await cells(); panel();
 }
 function fitView() {
-  const f = P.feats[sk.i], all = [...sk.under, ...f.paths], b = all.length ? S.box(all) : [-42, -42, 42, 42], w = Math.max(24, b[2] - b[0]) * 1.35, hh = Math.max(24, b[3] - b[1]) * 1.45;
+  const f = P.feats[sk.i], all = [...sk.under, ...f.paths.flatMap(S.repeated)], b = all.length ? S.box(all) : [-42, -42, 42, 42], w = Math.max(24, b[2] - b[0]) * 1.35, hh = Math.max(24, b[3] - b[1]) * 1.45;
   return { x: (b[0] + b[2]) / 2, y: (b[1] + b[3]) / 2, s: Math.min(S3.w / w, S3.h / hh) };
 }
-function leaveSketch() { sk = null; $('cv').setAttribute('hidden', ''); $('cv').innerHTML = ''; S3.leave(); }
+function leaveSketch() { clearTimeout(cellsT); sk = null; $('cv').setAttribute('hidden', ''); $('cv').innerHTML = ''; S3.leave(); }
 async function doneSketch() {
   endPen();
   const f = P.feats[sk.i];
+  clearTimeout(cellsT);
   await cells();
+  if (!sk) return;
   if (f.paths.length && !sk.cells.some((c) => c.on)) { toast(sk.cells.length ? 'Color in at least one area to pull.' : "The shape isn't closed yet. Join the ends, then it fills with color."); return; }
   leaveSketch();
   if (!f.paths.length) { P.feats = P.feats.filter((q) => q !== f); act = null; commit(); return update(); }
@@ -397,7 +822,7 @@ async function changed(noCommit) {
   drawPage(); panel();
   await cells();
 }
-let cellsN = 0;
+let cellsN = 0, cellsT = 0;
 async function cells() {
   const me = ++cellsN, f = P.feats[sk.i];
   const c = await engine.call('cells', P.feats.slice(0, sk.i), f.on, f.paths, f.picks);
@@ -413,7 +838,7 @@ function snap(q, { from = null, skip = null } = {}) {
   if (!snapOn) return q;
   const r = (sk.touch ? 18 : 11) / S3.view.s, spots = [[0, 0]];
   const mine = paths().filter((p) => p.id !== skip);
-  for (const p of mine) { for (const n of S.nodes(p)) spots.push(n); for (const { s, g } of S.segs(p)) if (g.t !== 'C') spots.push(S.at(s, g, 0.5)); if (p.gen) spots.push([p.gen.x, p.gen.y]); }
+  for (const p of mine) { for (const n of S.nodes(p)) spots.push(n); for (const { s, g } of S.segs(p)) if (g.t !== 'C') spots.push(S.at(s, g, 0.5)); if (p.gen) spots.push([p.gen.x, p.gen.y]); if (hasMid(p.pat)) spots.push([p.pat.cx || 0, p.pat.cy || 0]); }
   for (const u of sk.under) { const n = S.nodes(u); spots.push(n[0], n[n.length - 1]); if (n.length === 2) spots.push([(n[0][0] + n[1][0]) / 2, (n[0][1] + n[1][1]) / 2]); }
   if (sk.under.length) { const b = S.box(sk.under); spots.push([(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]); }
   for (const p of sk.pen) spots.push(p);
@@ -436,12 +861,12 @@ function snap(q, { from = null, skip = null } = {}) {
 
 const SKHELP = {
   move: 'Tap a shape to change it. Drag it to move it.', line: 'Tap from corner to corner. Tap the first corner again to close the shape.', shapes: '', free: 'Draw with your finger, pen or mouse. Join the ends to close the shape.',
-  bend: 'Drag a yellow dot to bend a line. Or tap two spots to make a new curved line.', corner: 'Drag a yellow dot away from its corner to make it round.', trim: 'Tap the bit of line you want to take away.', outline: 'Tap a closed shape to get a matching one around it.', color: 'Tap an area to color it in or leave it out. Colored areas get pulled.',
+  bend: 'Drag a yellow dot to bend a line. Or tap two spots to make a new curved line.', corner: 'Drag a yellow dot away from its corner to make it round.', trim: 'Tap the bit of line you want to take away.', outline: 'Tap a closed shape to get a matching one around it.', color: 'Tap an area to color it in or leave it out. Colored areas get pulled.', text: 'Type your words, then drag them into place.',
 };
 function setTool(t, first) {
   if (!first) endPen();
   sk.tool = t; sk.drag = null; sk.piece = null; sk.out = null; sk.cur = null; sk.mark = null;
-  if (t !== 'move') sk.sel = null;
+  if (t !== 'move' && !(t === 'text' && picked()?.words)) sk.sel = null;
   if (t === 'shapes') shapeShelf(); else shut();
   tools(); panel(); notes(); if (!first) drawPage();
 }
@@ -490,13 +915,14 @@ function penPoint(q) {
 /** Yellow dots of the current tool: what can be dragged on the page. */
 function dots() {
   const out = [];
-  if (sk.tool === 'bend') paths().forEach((p) => S.segs(p).forEach(({ s, g, i }) => g.t !== 'C' && out.push({ p: S.at(s, g, 0.5), do: 'bend', path: p, i })));
-  if (sk.tool === 'corner') paths().forEach((p) => S.corners(p).forEach((c) => out.push({ p: c.c, do: 'corner', path: p, i: c.i, k: c })));
-  const q = sk.tool === 'move' && picked();
+  if (sk.tool === 'bend') paths().forEach((p) => !p.words && S.segs(p).forEach(({ s, g, i }) => g.t !== 'C' && out.push({ p: S.at(s, g, 0.5), do: 'bend', path: p, i })));
+  if (sk.tool === 'corner') paths().forEach((p) => !p.words && S.corners(p).forEach((c) => out.push({ p: c.c, do: 'corner', path: p, i: c.i, k: c })));
+  const q = (sk.tool === 'move' || sk.tool === 'text') && picked();
   if (q) {
+    if (hasMid(q.pat)) { const { cx = 0, cy = 0 } = q.pat; out.push({ p: [cx, cy], do: 'mid', path: q }); if (q.pat.k === 'mirror') { const [x, y] = lineWay(q.pat), l = Math.min(S3.w, S3.h) * 0.36 / S3.view.s; out.push({ p: [cx + x * l, cy + y * l], do: 'mturn', path: q }); } }
     const b = S.box([q]), pad = 26 / S3.view.s;
     out.push({ p: [b[2] + pad, b[1] - pad], do: 'size', path: q, box: b, y: 1, ic: 'size' }, { p: [(b[0] + b[2]) / 2, b[3] + pad * 1.3], do: 'turn', path: q, box: b, y: 1 });
-    if (S.segs(q).length <= 14 && !(q.gen && ['circle', 'slot', 'round', 'half', 'pie'].includes(q.gen.k)) && !q.g.every((g) => g.t === 'C')) S.nodes(q).forEach((p, i) => out.push({ p, do: 'node', path: q, i, w: 1 }));
+    if (S.segs(q).length <= 14 && !q.words && !(q.gen && ['circle', 'slot', 'round', 'half', 'pie'].includes(q.gen.k)) && !q.g.every((g) => g.t === 'C')) S.nodes(q).forEach((p, i) => out.push({ p, do: 'node', path: q, i, w: 1 }));
   }
   return out;
 }
@@ -510,7 +936,14 @@ function drawPage() {
   sk.cells.forEach((c) => { if (c.on || sk.tool === 'color') out.push(`<path class="cell${c.on ? '' : ' off'}" d="${c.loops.map((l) => D(l, true)).join('')}"/>`); });
   if (sk.where === 'board' && sk.page.y[2] > 0.3 && Math.abs(sk.page.x[2]) < 1e-6) { const a = scr([0, -sk.page.o[2] / sk.page.y[2]])[1]; out.push(`<line class="under" x1="0" x2="${W}" y1="${a}" y2="${a}"/><text class="tab" x="14" y="${a - 8}">Table</text>`); }
   sk.under.forEach((u) => out.push(`<path class="under" d="${D(S.points(u))}"/>`));
-  paths().forEach((p) => out.push(`<path class="pl${p.id === sk.sel ? ' on' : ''}" d="${D(S.points(p), p.c)}"/>`));
+  paths().forEach((p) => S.repeated(p).forEach((q, i) => {
+    const on = p.id === sk.sel ? ' on' : '', rep = i ? ' rep' : '';
+    if (!p.words) return out.push(`<path class="pl${on}${rep}" d="${D(S.points(q), q.c)}"/>`);
+    out.push(`<path class="pl let${on}${rep}" d="${S.letters(q).map((l) => D(S.points(l), true)).join('')}"/>`);
+    if (on && !i) out.push(`<path class="pl box" d="${D(S.points(q), true)}"/>`);
+  }));
+  const pat = picked()?.pat;
+  if (pat?.k === 'mirror') for (const k of pat.way === 'both' ? [0, 1] : [0]) { const [x, y] = lineWay(pat, k), c = [pat.cx || 0, pat.cy || 0]; out.push(`<path class="mir" d="${D([[c[0] - x * 2000, c[1] - y * 2000], [c[0] + x * 2000, c[1] + y * 2000]])}"/>`); }
   if (sk.piece) out.push(`<path class="pl cut" d="${D(S.points({ c: false, s: sk.piece.show.s, g: [sk.piece.show.g] }))}"/>`);
   if (sk.ink) out.push(`<path class="pl pen" d="${D(sk.ink)}"/>`);
   const lab = (a, b, t) => { const [x, y] = scr([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]), w = t.length * 9 + 18; return `<g transform="translate(${x.toFixed(1)} ${(y - 24).toFixed(1)})"><rect class="labb" x="${-w / 2}" y="-14" width="${w}" height="26" rx="10"/><text class="lab" y="5">${t}</text></g>`; };
@@ -523,7 +956,8 @@ function drawPage() {
   for (const d of dots()) {
     const q = scr(d.p);
     if (d.do === 'size') out.push(`<g transform="translate(${q[0]} ${q[1]})"><circle class="dot y" r="13"/><path d="M-5-5L5 5M5 0v5h-5M-5 0v-5h5" fill="none" stroke="#14213d" stroke-width="2.4" stroke-linecap="round"/></g>`);
-    else if (d.do === 'turn') out.push(`<g transform="translate(${q[0]} ${q[1]})"><circle class="dot y" r="13"/><path d="M5-3a6 6 0 1 0 1 4M6-7v5h-5" fill="none" stroke="#14213d" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></g>`);
+    else if (d.do === 'mid') out.push(`<g transform="translate(${q[0]} ${q[1]})"><circle class="dot p" r="14"/><path d="M-7 0H7M0-7V7" stroke="#fff" stroke-width="2.600" stroke-linecap="round"/></g>`);
+    else if (d.do === 'turn' || d.do === 'mturn') out.push(`<g transform="translate(${q[0]} ${q[1]})"><circle class="dot y" r="13"/><path d="M5-3a6 6 0 1 0 1 4M6-7v5h-5" fill="none" stroke="#14213d" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></g>`);
     else out.push(`<circle class="dot${d.w ? '' : ' y'}" cx="${q[0]}" cy="${q[1]}" r="${d.w ? 7 : 9}"/>`);
   }
   if (sk.drag?.label) out.push(lab(sk.drag.label[0], sk.drag.label[0], sk.drag.label[1]));
@@ -553,11 +987,13 @@ function pageDown(e) {
   if (dot) { sk.drag = { ...start, ...dot, from: structuredClone(dot.path) }; if (!P.feats[sk.i].picks) sk.cells = []; return; }
   if (t === 'free') { sk.ink = [q]; sk.drag = { do: 'ink', ...start }; return; }
   if (t === 'line' || t === 'bend') { sk.cur = snap(q, { from: sk.pen[sk.pen.length - 1] }); sk.drag = { do: 'pen', ...start }; return drawPage(); }
-  if (t === 'move' || t === 'shapes') {
-    const n = S.nearest(paths(), q);
-    let hit = n && n.d < near ? paths()[n.k] : null;
-    if (!hit) { const l = paths().filter((p) => p.c && insidePath(p, q)); hit = l.find((p) => p.id === sk.sel) || l.sort((a, b) => areaBox(a) - areaBox(b))[0]; }
-    if (hit) { if (t === 'shapes') { sk.tool = 'move'; shut(); tools(); } sk.sel = hit.id; sk.drag = { do: 'shift', ...start, path: hit, from: structuredClone(hit), box: S.box([hit]) }; drawPage(); return; }
+  if (t === 'move' || t === 'shapes' || t === 'text') {
+    // any copy in a pattern can be picked up
+    const E = paths().flatMap((p) => S.repeated(p).map((z, c) => ({ z, p, c }))), n = S.nearest(E.map((o) => o.z), q);
+    let got = n && n.d < near ? E[n.k] : null;
+    if (!got) { const l = E.filter((o) => o.z.c && insidePath(o.z, q)); got = l.find((o) => o.p.id === sk.sel) || l.sort((a, b) => areaBox(a.z) - areaBox(b.z))[0]; }
+    const hit = got?.p;
+    if (hit) { if (t === 'shapes') { sk.tool = 'move'; shut(); tools(); } sk.sel = hit.id; sk.drag = { do: 'shift', ...start, path: hit, from: structuredClone(hit), box: S.box([hit]), m: S.hasPat(hit) ? copies(hit)[got.c] : [1, 0, 0, 1, 0, 0] }; if (t === 'text' && !hit.words) { sk.tool = 'move'; tools(); } drawPage(); return; }
   }
   sk.drag = { do: 'pan', ...start, v: { ...S3.view } };
 }
@@ -575,7 +1011,7 @@ function pageMove(e) {
   }
   const q = page2(e), D = sk.drag;
   if (!D) {
-    if (sk.tool === 'trim') { const z = S.pieceAt(paths(), q, sk.under); sk.piece = z && z.d < 14 / S3.view.s ? z : null; drawPage(); } else if ((sk.tool === 'line' || sk.tool === 'bend') && !touchy(e)) { sk.cur = snap(q, { from: sk.pen[sk.pen.length - 1] }); drawPage(); }
+    if (sk.tool === 'trim') { const z = S.pieceAt(paths(), q, others()); sk.piece = z && !paths()[z.k].words && z.d < 14 / S3.view.s ? z : null; drawPage(); } else if ((sk.tool === 'line' || sk.tool === 'bend') && !touchy(e)) { sk.cur = snap(q, { from: sk.pen[sk.pen.length - 1] }); drawPage(); }
     return;
   }
   const far = Math.hypot(e.clientX - D.e[0], e.clientY - D.e[1]);
@@ -586,8 +1022,14 @@ function pageMove(e) {
   if (D.do === 'ink') { for (const c of e.getCoalescedEvents?.() || [e]) { const z = page2(c), l = sk.ink[sk.ink.length - 1]; if (S.dist(z, l) > 1.5 / S3.view.s) sk.ink.push(z); } }
   if (D.do === 'pen') sk.cur = snap(q, { from: sk.pen[sk.pen.length - 1] });
   if (D.do === 'shift') { // the middle clicks to other middles and to the face's middle
-    const c = D.from.gen ? [D.from.gen.x, D.from.gen.y] : [(D.box[0] + D.box[2]) / 2, (D.box[1] + D.box[3]) / 2], to = snap([c[0] + d[0], c[1] + d[1]], { skip: D.path.id });
-    put(S.moved(D.from, { d: [to[0] - c[0], to[1] - c[1]] }));
+    const c0 = D.from.gen ? [D.from.gen.x, D.from.gen.y] : [(D.box[0] + D.box[2]) / 2, (D.box[1] + D.box[3]) / 2], [a, b, k, l, ox, oy] = D.m, c = [a * c0[0] + k * c0[1] + ox, b * c0[0] + l * c0[1] + oy], to = snap([c[0] + d[0], c[1] + d[1]], { skip: D.path.id });
+    let v = [to[0] - c[0], to[1] - c[1]];
+    const all = together && S.hasPat(D.from), Q = a * l - b * k;
+    if (!all) v = [(l * v[0] - k * v[1]) / Q, (a * v[1] - b * v[0]) / Q];
+    put(slid(D.from, v, all));
+  }
+  if (D.do === 'mid') { const [cx, cy] = snap(q, { skip: D.path.id }); put({ ...D.from, pat: { ...D.from.pat, cx, cy } }); }
+  if (D.do === 'mturn') { let a = (Math.atan2(q[1] - (D.from.pat.cy || 0), q[0] - (D.from.pat.cx || 0)) * 180) / Math.PI - (D.from.pat.way === 'ud' ? 0 : 90); a = snapOn ? Math.round(a / 15) * 15 : Math.round(a); a = ((((a + 90) % 180) + 180) % 180) - 90; put({ ...D.from, pat: { ...D.from.pat, a } }); D.label = [[D.from.pat.cx || 0, D.from.pat.cy || 0], `${a}°`];
   }
   if (D.do === 'node') { const n = S.nodes(D.from), k = n.length; put(S.moveNode(D.from, D.i, snap(q, { skip: D.path.id, from: n[(D.i + k - 1) % k] }))); }
   if (D.do === 'bend') { sk.mark = null; const p = S.bend(D.from, D.i, q, 6 / S3.view.s); put(p); D.label = null; }
@@ -597,6 +1039,7 @@ function pageMove(e) {
     let k = Math.max(0.05, S.dist(q, o) / S.dist(D.p, o));
     if (snapOn && g) k = Math.max(1, Math.round(g.w * k)) / g.w;
     const p = S.moved(D.from, { k, o: g ? [g.x, g.y] : o });
+    if (p.words) p.words = { ...p.words, auto: undefined };
     put(p); const z = S.box([p]); D.label = [[(z[0] + z[2]) / 2, z[1]], `${fmt(z[2] - z[0])} × ${fmt(z[3] - z[1])} mm`];
   }
   if (D.do === 'turn') {
@@ -618,9 +1061,10 @@ function pageUp(e) {
   if (D.do === 'pen') { const z = snap(q, { from: sk.pen[sk.pen.length - 1] }); if (touchy(e)) sk.cur = null; if (D.go && !sk.pen.length) penPoint(snap(D.q)); return penPoint(z); }
   if (D.go && D.do !== 'pan') return changed();
   if (D.go) return;
-  if (sk.tool === 'trim') { const z = S.pieceAt(paths(), q, sk.under); sk.piece = null; if (z && z.d < (sk.touch ? 24 : 14) / S3.view.s) { setPaths(S.trim(paths(), z)); return changed(); } }
+  if (sk.tool === 'trim') { const z = S.pieceAt(paths(), q, others()); sk.piece = null; if (z && !paths()[z.k].words && z.d < (sk.touch ? 24 : 14) / S3.view.s) { setPaths(S.trim(paths(), z)); return changed(); } }
   if (sk.tool === 'outline') {
     const n = S.nearest(paths(), q), hit = (n && n.d < (sk.touch ? 24 : 13) / S3.view.s && paths()[n.k].c && paths()[n.k]) || paths().filter((p) => p.c && insidePath(p, q)).sort((a, b) => areaBox(a) - areaBox(b))[0];
+    if (hit?.words) return toast('Words can\'t have an outline yet. Tap a shape.');
     if (hit) { sk.out = { src: S.whole(hit), ids: [] }; return outline(sk.by).then(() => changed()); }
     toast('Tap a closed shape.');
   }
@@ -628,7 +1072,7 @@ function pageUp(e) {
     const inC = (c) => c.loops.reduce((k, l) => k + insidePath({ c: true, s: l[0], g: l.slice(1).map((p) => ({ t: 'L', p })) }, q), 0) === 1, c = sk.cells.find(inC);
     if (c) { c.on = !c.on; P.feats[sk.i].picks = sk.cells.filter((z) => z.on).map((z) => z.at); commit(); return drawPage(); }
   }
-  if (sk.tool === 'move') { if (D.do === 'pan') sk.sel = null; if (!sk.cells.length) cells(); drawPage(); panel(); }
+  if (sk.tool === 'move' || sk.tool === 'text') { if (D.do === 'pan' && sk.tool === 'move') sk.sel = null; if (!sk.cells.length) cells(); drawPage(); panel(); }
 }
 /** Loose freehand ends click onto nearby line ends. */
 function snapEnds(p) {
@@ -638,13 +1082,72 @@ function snapEnds(p) {
   e.b = [e.b[0] + b[0] - e.p[0], e.b[1] + b[1] - e.p[1]]; e.p = b;
   return p;
 }
+/** Lines that a trim can stop at but not remove: the face's outline, and every copy a pattern makes. */
+const others = () => [...sk.under, ...paths().flatMap((p) => (p.words ? S.repeated(p).flatMap(S.letters) : S.repeated(p).slice(1)))];
+/** Slide a shape. In one piece, its pattern's middle goes along. */
+const slid = (p, d, all) => { const q = S.moved(p, { d }); return all && hasMid(p.pat) ? { ...q, pat: { ...p.pat, cx: (p.pat.cx || 0) + d[0], cy: (p.pat.cy || 0) + d[1] } } : q; };
+function newPat(p, k) {
+  const b = S.box([p]), u = sk.under.length ? S.box(sk.under) : [0, 0, 0, 0], c = p.gen ? [p.gen.x, p.gen.y] : [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2];
+  const r = makePat(k, p.pat, [(u[0] + u[2]) / 2, (u[1] + u[3]) / 2], c, b[2] - b[0], b[3] - b[1]);
+  const room = Math.min(u[2] - u[0], u[3] - u[1]), m = r.pat && [r.pat.cx, r.pat.cy];
+  if (k === 'circle' && S.dist(c, m) < 1 && Math.max(b[2] - b[0], b[3] - b[1]) < room * 0.25) r.at[1] = m[1] + room * 0.32; // small ones on a side start as a ring, not a clump
+  return { ...S.moved(p, { d: [r.at[0] - c[0], r.at[1] - c[1]] }), pat: r.pat };
+}
+
+// ---------- words ----------
+async function textTool(first) {
+  const go = () => { if (!sk) return; setTool('text', first); if (innerWidth > 760) $('txt')?.focus(); };
+  if (FONTS) return go();
+  busy(true, 'Getting the letters');
+  try { await loadFonts(); } catch { toast('The letters could not be loaded. Check the internet and try again.'); if (first && sk) setTool('shapes', true); return; } finally { busy(false); }
+  go();
+}
+/** Letters start out filling a good part of the page, and shrink to fit while typing. */
+function setWords(p, o) {
+  const w = { ...p.words, ...o }, loops = textLoops(w), at = S.wordAt(p);
+  if (!loops.length) return;
+  const b = bounds(loops.map((l) => flatten(l, [1, 0, 0, 1, 0, 0], 0.05)));
+  put(S.wordPath(w, loops, { id: p.id, c: at.c, deg: at.deg, k: w.auto ? Math.min(w.auto[0] / b.w, w.auto[1] / b.h) : at.k, pat: p.pat }));
+}
+function typeWords(value) {
+  const text = cleanText(value), p = paths().find((q) => q.id === sk.word);
+  if (!text.trim() || !textLoops({ ...word, text }).length) { if (p) { sk.gone = p; setPaths(paths().filter((q) => q !== p)); } } else if (p) setWords(p, { text });
+  else {
+    const u = sk.under.length ? S.box(sk.under) : null, c = u ? [(u[0] + u[2]) / 2, (u[1] + u[3]) / 2] : [Math.round(S3.view.x), Math.round(S3.view.y)], room = u ? [(u[2] - u[0]) * 0.8, (u[3] - u[1]) * 0.6] : [70, 24];
+    const q = sk.gone ? { ...sk.gone } : S.wordPath({ text, font: word.font, bend: 0, gap: 0, auto: room }, textLoops({ text, font: word.font, bend: 0, gap: 0 }), { c });
+    const f = P.feats[sk.i];
+    if (!f.paths.length && act?.fresh && Math.abs(f.h) >= 5) f.h = f.on === 'bed' ? 3 : 1.5;
+    sk.gone = null; sk.word = q.id; setPaths([...paths(), q]); sk.sel = q.id; setWords(q, { text });
+  }
+  P.feats[sk.i].picks = null;
+  drawPage(); clearTimeout(cellsT); cellsT = setTimeout(() => sk && cells(), 220);
+}
+function wordPanel(p) {
+  sk.word = p?.id || null;
+  if (!FONTS) { loadFonts().then(() => sk && panel(), () => {}); return [note('Getting the letters')]; }
+  const box = h('textarea', { id: 'txt', rows: Math.min(3, (p?.words.text.split('\n').length || 1) + 1), maxlength: 60, placeholder: 'Type here', 'aria-label': 'Your words', autocomplete: 'off', spellcheck: 'false' }), now = () => paths().find((q) => q.id === sk?.word);
+  box.value = p?.words.text || '';
+  box.addEventListener('input', () => typeWords(box.value));
+  box.addEventListener('change', () => { commit(); setTimeout(() => { if (sk && box.isConnected && document.activeElement !== box) panel(); }, 250); });
+  const out = [h('div', { class: 'f' }, box, h('div', { class: 'pics' }, Object.entries(PICS).map(([c, k]) => h('button', { 'aria-label': `Add a ${SHAPES[k][0].toLowerCase()}`, html: `<svg viewBox="-.6 -.6 1.200 1.200"><path d="${pathD(SHAPES[k][1])}" fill="currentColor" fill-rule="evenodd"/></svg>`, onclick: () => { box.setRangeText(c, box.selectionStart, box.selectionEnd, 'end'); typeWords(box.value); commit(); if (!p) panel(); } }))))];
+  if (p) {
+    const cap = 0.02 * (FONTS[p.words.font] || FONTS.round).cap, set = (o) => { const q = now(); if (q) { setWords(q, o); drawPage(); } }, end = { end: () => changed() };
+    out.push(slider('Letter size', S.wordAt(p).k * cap, 2, 60, 0.5, (v) => { const q = now(); if (q) { const a = S.wordAt(q); put(S.moved({ ...q, words: { ...q.words, auto: undefined } }, { k: v / cap / a.k, o: a.c })); drawPage(); } }, end));
+    out.push(slider('Bend', p.words.bend, -100, 100, 2, (v) => set({ bend: Math.abs(v) < 5 ? 0 : v }), { ...end, unit: '' }), slider('Letter spacing', p.words.gap, -10, 60, 1, (v) => set({ gap: v }), { ...end, unit: '' }));
+  }
+  out.push(h('div', { class: 'f' }, h('div', { class: 'opts fonts', role: 'group', 'aria-label': 'Letters' }, Object.entries(FONTS).map(([k, f]) => {
+    const L = textLoops({ text: 'Abc', font: k }), b = bounds(L.map((l) => flatten(l, [1, 0, 0, 1, 0, 0], 0.1))), on = k === (p?.words.font || word.font);
+    return h('button', { class: on ? 'on' : '', 'aria-pressed': String(on), html: `<svg viewBox="${b.x0} ${b.y0} ${b.w} ${b.h}"><path d="${pathD(L)}" fill="currentColor"/></svg>`, onclick: () => { word.font = k; const q = now(); if (q) { setWords(q, { font: k }); changed(); } else panel(); } }, h('span', {}, f.name));
+  }))));
+  return out;
+}
 async function outline(by) {
   sk.by = by;
   const o = sk.out;
   if (!o) return;
   const l = Math.abs(by) < 0.1 ? [] : await engine.call('outline', o.src, by);
   if (!sk || sk.out !== o) return;
-  setPaths([...paths().filter((p) => !o.ids.includes(p.id)), ...l.map((p) => ({ ...p, id: uid() }))]);
+  setPaths([...paths().filter((p) => !o.ids.includes(p.id)), ...l.map((p) => ({ ...p, id: uid(), ...(o.src.pat && { pat: o.src.pat }) }))]);
   o.ids = paths().slice(-l.length || paths().length).map((p) => p.id);
   if (!l.length) { o.ids = []; if (Math.abs(by) >= 0.1) toast("There's no room for an outline that far in."); }
   drawPage();
@@ -688,15 +1191,9 @@ const SOLID = {
 const HOLE = { screw: ['Screw hole', { w: 4.5, h: 10 }], round: ['Key ring hole', { w: 5, h: 10 }] };
 const DIM = { w: 'Wide', d: 'Deep', h: 'Tall', t: 'Thick' };
 function solidShelf() {
-  const make = (k, [, d]) => async () => {
-    const hole = !!HOLE[k], s = sel?.k === 'face' ? sel.ref : null;
-    if (hole && !s) { shut(); toast('Tap a flat side first, then pick the hole.'); sel = null; return update(); }
-    let on = s || 'bed', u = 0, v = 0;
-    if (s) { const pg = await engine.call('page', P.feats, s); if (!pg.err) { const q = pg.frame, z = s.p.map((c, i) => c - q.o[i]); u = Math.round(q.x.reduce((t, c, i) => t + c * z[i], 0)); v = Math.round(q.y.reduce((t, c, i) => t + c * z[i], 0)); } } else if (cur) { u = Math.round(cur.box[3] + d.w / 2 + 6); if (u + d.w / 2 > 88) u = 0; }
-    await addStep({ t: 'solid', k, on, u, v, r: 0, d: { ...d }, ...(hole && { thru: true }) }); commit();
-  };
+  const make = (k, [, d]) => () => pickUp({ k, d: { ...d }, ...(HOLE[k] && { thru: true }) });
   const row = (o) => Object.entries(o).map(([k, d]) => h('button', { html: icon(k === 'round' ? 'holeR' : k), onclick: make(k, d) }, h('span', {}, d[0])));
-  shelf('solid', h('h3', {}, sel?.k === 'face' ? 'Add to the side you picked' : 'Add a shape'), row(SOLID), h('h3', {}, 'Ready-made holes'), row(HOLE));
+  shelf('solid', h('h3', {}, sel?.k === 'face' ? 'Add where you tapped' : 'Add a shape'), row(SOLID), h('h3', {}, 'Ready-made holes'), row(HOLE));
   tools();
 }
 function moreShelf() {
@@ -721,8 +1218,8 @@ async function addLid() {
 
 // ---------- the panel ----------
 function panel() {
-  const el = $('panel'), top = el.scrollTop, was = el.dataset.k, k = sk ? 'sk' + sk.tool + (sk.sel || '') : bd ? 'bd' : act ? act.id : sel ? sel.k : arm;
-  const kids = sk ? sketchPanel() : bd ? boardPanel() : act ? stepPanel() : sel ? selPanel() : arm === 'round' ? roundPanel() : null;
+  const el = $('panel'), top = el.scrollTop, was = el.dataset.k, k = sk ? 'sk' + sk.tool + (sk.sel || '') : bd ? 'bd' : act ? act.id + mode : sel ? sel.k : arm;
+  const kids = sk ? sketchPanel() : bd ? boardPanel() : act ? stepPanel() : sel ? selPanel() : placing ? placePanel() : arm === 'round' ? roundPanel() : null;
   el.hidden = !kids;
   if (kids) el.replaceChildren(...kids.flat().filter(Boolean));
   el.dataset.k = k; el.scrollTop = was === k ? top : 0;
@@ -731,8 +1228,12 @@ const head = (t, done) => h('div', { class: 'head' }, h('h2', {}, t), done && h(
 const roundPanel = () => [head('Round'), note('Tap an edge on your build. Tap more edges to round them together.'), btn('roundE', 'Round everything', () => { if (!cur) return toast('Make something first.'); addStep({ t: 'round', e: 'all', r: 2, keep: true }).then(commit); }, 'big')];
 function selPanel() {
   if (sel.k === 'edge') return [head('This edge'), btn('roundE', 'Round it', () => addStep({ t: 'round', e: [sel.ref], r: 3 }).then(commit), 'big'), btn('bevel', 'Slice it flat', () => addStep({ t: 'round', e: [sel.ref], r: 3, bevel: true }).then(commit), 'big alt')];
-  const r = sel.ref;
-  return [head('This side'), btn('draw', 'Draw on it', () => startDraw(r), 'big'), btn('pull', 'Push or pull it', () => addStep({ t: 'face', f: r, h: 5 }).then(commit), 'big alt'), btn('solid', 'Add a shape here', solidShelf, 'big alt'), btn('hollow', 'Hollow out from here', () => addStep({ t: 'hollow', f: r, w: 2 }).then(commit), 'big alt'), note('Or drag the yellow arrow.')];
+  const r = sel.ref, own = sel.own?.id && P.feats.find((f) => f.id === sel.own.id), name = own && (HOLE[own.k] || SOLID[own.k])[0].toLowerCase();
+  const grab = (m) => () => { const { id } = own; edit(id).then(() => { mode = m; panel(); overlay(); }); }, mine = [];
+  if (own) mine.push(btn('mv', `Move, turn or size the ${name}`, grab('move'), 'big alt'));
+  if (!sel.own?.alone) mine.push(btn('part', cur.pieces > 1 ? 'Move this whole part' : 'Move the whole build', movePart, 'big alt'));
+  if (sel.k === 'part') return [head(own ? (HOLE[own.k] || SOLID[own.k])[0] : 'This part'), ...mine, note('This side is curved. You can add a shape to it, but only draw on flat sides.'), btn('solid', 'Add a shape here', solidShelf, 'big alt')];
+  return [head('This side'), btn('draw', 'Draw on it', () => startDraw(r), 'big'), btn('text', 'Write on it', () => startDraw(r, 'text'), 'big alt'), btn('pull', 'Push or pull it', () => addStep({ t: 'face', f: r, h: 5 }).then(commit), 'big alt'), btn('solid', 'Add a shape here', solidShelf, 'big alt'), btn('hollow', 'Hollow out from here', () => addStep({ t: 'hollow', f: r, w: 2 }).then(commit), 'big alt'), ...mine, note('Or drag the yellow arrow.')];
 }
 function boardPanel() {
   const set = (k) => (v) => { bd[k] = v; boardFrame(); }, o = { end: () => {} };
@@ -748,7 +1249,7 @@ function stepPanel() {
   let name = NAMES[f.t];
   if (f.t === 'draw') {
     name = { pull: 'Push or pull', twist: 'Twist', spin: 'Spin' }[f.how];
-    out.push(options('', f.how, [['pull', 'Pull', 'pull'], ['twist', 'Twist', 'twist'], ['spin', 'Spin', 'spin']], pick((v) => { f.how = v; if (v === 'twist') { f.turn ??= 45; if (Math.abs(f.h) < 15) f.h = 30; } if (v !== 'pull') f.thru = false; })));
+    out.push(options('', f.how, [['pull', 'Pull', 'pull'], ['twist', 'Twist', 'twist'], ['spin', 'Spin', 'spin']], pick((v) => { f.how = v; if (v === 'twist') { f.turn ??= 45; if (Math.abs(f.h) < 15) f.h = 30; } if (v !== 'pull') delete f.back; if (v !== 'pull') f.thru = false; })));
     if (f.how === 'spin') {
       out.push(options('Spin around its', f.side || 'left', [['left', 'Left side'], ['right', 'Right side']], pick((v) => { f.side = v; })), slider('Hole in the middle', f.gap || 0, 0, 40, 0.5, live((v) => { f.gap = v; })), options('', f.op === 'cut' ? 'cut' : 'add', [['add', 'Add on', 'addOn'], ['cut', 'Cut away', 'cutIn']], pick((v) => { f.op = v; })));
     } else {
@@ -756,19 +1257,17 @@ function stepPanel() {
       if (!f.thru) out.push(main(slider(isCut ? 'How deep' : 'How tall', Math.abs(f.h), 0.5, 120, 0.5, live((v) => { f.h = s * v; }))));
       if (f.how === 'twist') out.push(slider('Twist', f.turn, -360, 360, 5, live((v) => { f.turn = v; }), { unit: '°' }));
       const where = act.page?.where;
-      if (where && cur) out.push(options('', isCut || f.thru ? 'cut' : 'add', [['add', 'Add on', 'addOn'], ['cut', 'Cut away', 'cutIn']], pick((v) => { f.thru = false; if (where === 'face') { f.op = undefined; f.h = Math.abs(f.h || 5) * (v === 'cut' ? -1 : 1); } else f.op = v === 'cut' ? 'cut' : undefined; })));
+      if (where && cur) out.push(options('', isCut || f.thru ? 'cut' : 'add', [['add', 'Add on', 'addOn'], ['cut', 'Cut away', 'cutIn']], pick((v) => { f.thru = false; f.op = v; if (where !== 'bed') f.h = Math.abs(f.h || 5) * (v === 'cut' ? -1 : 1); })));
+      if (where && where !== 'bed' && cur && !f.thru && f.how === 'pull') out.push(wayPicker(f.back !== undefined ? 0 : s, pick((v) => { f.op = isCut ? 'cut' : 'add'; if (v === 'both') f.back = Math.abs(f.h); else { delete f.back; f.h = Math.abs(f.h) * (v === 'in' ? -1 : 1); } })), f.back !== undefined && slider('How far the other way', f.back, 0, 120, 0.5, live((v) => { f.back = v; })));
       if (where === 'face' && (isCut || f.thru) && f.how === 'pull') out.push(btn('thruIn', f.thru ? 'Goes all the way through' : 'Cut all the way through', () => { f.thru = !f.thru; if (!f.thru) f.h = -5; commit(); update(); }, 'big alt'));
     }
     out.push(btn('draw', 'Change the drawing', () => openSketch(at(), 'move'), 'big alt'));
   }
   if (f.t === 'face') out.push(f.thru ? null : main(slider('How far', f.h, -60, 100, 0.5, live((v) => { f.h = v; }))), note('Out makes it bigger. In cuts it away.'));
-  if (f.t === 'solid') {
-    const hole = HOLE[f.k]; name = (hole || SOLID[f.k])[0];
-    for (const k of Object.keys(f.d)) if (!(k === 'h' && f.thru)) { const s = slider(hole && k === 'h' ? 'Deep' : DIM[k], f.d[k], k === 't' || hole ? 1 : 2, k === 't' ? 30 : hole ? 20 : 120, 0.5, live((v) => { f.d[k] = Math.max(0.5, v); })); out.push(k === 'h' ? main(s) : s); }
-    if (['box', 'pyramid', 'wedge'].includes(f.k)) out.push(slider('Turn', f.r, 0, 345, 15, live((v) => { f.r = v; }), { unit: '°' }));
-    if (hole) out.push(options('', f.thru ? 't' : 'd', [['t', 'All the way through'], ['d', 'Part way']], pick((v) => { f.thru = v === 't'; })));
-    else if (at() > 0) out.push(options('', f.op === 'cut' ? 'cut' : 'add', [['add', 'Add on', 'addOn'], ['cut', 'Cut away', 'cutIn']], pick((v) => { f.op = v === 'cut' ? 'cut' : undefined; })));
-    if (act.page?.lines.length) out.push(btn('center', 'Put it in the middle', () => { const b = S.box(act.page.lines.map((l) => ({ c: false, s: l[0], g: l.slice(1).map((p) => ({ t: 'L', p })) }))); f.u = (b[0] + b[2]) / 2; f.v = (b[1] + b[3]) / 2; commit(); update(); }, 'big alt'));
+  if (movable(f)) {
+    if (!act.page || !act.tool) return [head(f.t === 'part' ? 'Moved part' : (HOLE[f.k] || SOLID[f.k])[0], () => finish()), h('p', { class: 'warn' }, r.err || 'The side this was on is gone.'), btn('trash', 'Delete this step', removeStep, 'big alt no')];
+    name = f.t === 'part' ? 'This part' : (HOLE[f.k] || SOLID[f.k])[0];
+    out.push(...movePanel(f));
   }
   if (f.t === 'round') out.push(slider('How round', f.r, 0.5, 30, 0.5, live((v) => { f.r = v; })), options('', f.bevel ? 'b' : 'r', [['r', 'Round', 'roundE'], ['b', 'Flat slice', 'bevel']], pick((v) => { f.bevel = v === 'b'; })),
     f.e === 'all' ? h('button', { class: 'sw' + (f.keep ? ' on' : ''), role: 'switch', 'aria-checked': String(!!f.keep), onclick: () => { f.keep = !f.keep; commit(); update(); } }, 'Keep the bottom flat', h('i')) : note('Tap more edges to add them. Tap one again to leave it out.'));
@@ -784,23 +1283,27 @@ function notes() {
   if (say) { say.hidden = !r?.err; say.textContent = r?.err || ''; }
   if (sk) t = sk.pen.length ? '' : SKHELP[sk.tool];
   else if (bd) t = 'Tilt the page, then draw on it';
+  else if (placing) t = placing.move ? 'Tap the new spot' : HOLES.has(placing.k) ? 'Tap your build where the hole should go' : cur ? 'Tap your build or the table where it should go' : HINTS.place;
+  else if (f && r?.joins) t = 'It touches another part, so they are joined. Slide it away to keep them apart.';
   else if (f && r?.used && r.used < (f.r ?? f.w) - 0.001) t = `${f.t === 'round' ? 'As round' : 'As thick'} as it can go here: ${fmt(r.used)} mm`;
   else if (arm) t = HINTS[arm];
   else if (P && !P.feats.length) t = 'Tap Draw to start, or add a ready-made shape';
   $('hint').textContent = t;
-  $('stage').classList.toggle('aim', !!arm);
+  $('stage').classList.toggle('aim', !!arm || !!placing);
 }
 const GEN = { w: 'Wide', h: 'Tall', t: 'Thick', cr: 'Corner', n: 'Sides', a: 'Slice' };
 function sketchPanel() {
   const p = picked(), out = [];
-  const title = { move: p ? (p.gen ? S.KINDS[p.gen.k].name : 'Your shape') : 'Drawing', line: 'Line', shapes: 'Shapes', free: 'Freehand', bend: 'Bend', corner: 'Round a corner', trim: 'Trim', outline: 'Outline', color: 'Color in' }[sk.tool];
+  const title = { move: p?.words ? 'Words' : p ? (p.gen ? S.KINDS[p.gen.k].name : 'Your shape') : 'Drawing', line: 'Line', shapes: 'Shapes', free: 'Freehand', bend: 'Bend', corner: 'Round a corner', trim: 'Trim', outline: 'Outline', color: 'Color in', text: 'Words' }[sk.tool];
+  if (sk.tool === 'text' || p?.words) out.push(...wordPanel(p?.words ? p : null));
   if (p) {
     const g = p.gen;
     if (g) for (const k of Object.keys(S.KINDS[g.k].d)) {
       const big = k === 'n' ? 12 : k === 'a' ? 350 : k === 't' || k === 'cr' ? 40 : 150, small = k === 'n' ? 3 : k === 'a' ? 10 : k === 'cr' ? 0 : 1;
       out.push(slider(GEN[k], g[k], small, big, k === 'n' ? 1 : k === 'a' ? 5 : 0.5, (v) => { const q = picked(); put(S.regen({ id: q.id, gen: { ...q.gen, [k]: k === 'n' ? clamp(Math.round(v), 3, 40) : Math.max(small, v) } })); drawPage(); }, { unit: k === 'n' ? '' : k === 'a' ? '°' : 'mm', end: () => changed() }));
     }
-    out.push(h('div', { class: 'act', style: 'grid-template-columns:repeat(3,1fr)' }, btn('copy', 'Copy', () => { const q = { ...S.moved(p, { d: [6, -6] }), id: uid() }; setPaths([...paths(), q]); sk.sel = q.id; changed(); }), btn('center', 'Middle', () => { const u = sk.under.length ? S.box(sk.under) : [0, 0, 0, 0], b = S.box([p]); put(S.moved(p, { d: [(u[0] + u[2] - b[0] - b[2]) / 2, (u[1] + u[3] - b[1] - b[3]) / 2] })); changed(); }), btn('trash', 'Delete', removePath)));
+    out.push(h('div', { class: 'act', style: 'grid-template-columns:repeat(3,1fr)' }, btn('copy', 'Copy', () => { const q = { ...S.moved(p, { d: [6, -6] }), id: uid() }; setPaths([...paths(), q]); sk.sel = q.id; changed(); }), btn('center', 'Middle', () => { const u = sk.under.length ? S.box(sk.under) : [0, 0, 0, 0], b = S.box([p]); const all = together && hasMid(p.pat), c = all ? [p.pat.cx || 0, p.pat.cy || 0] : [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]; put(slid(p, [(u[0] + u[2]) / 2 - c[0], (u[1] + u[3]) / 2 - c[1]], all)); changed(); }), btn('trash', 'Delete', removePath)));
+    out.push(...patternPanel(p.pat, (k) => { put({ ...p, ...newPat(p, k) }); changed(); }, (o) => { const q = picked(); put({ ...q, pat: { ...q.pat, ...o } }); changed(); }));
   }
   if (sk.tool === 'outline') out.push(slider('How far out', sk.by, -20, 20, 0.5, (v) => { outline(v); }, { end: () => sk.out && changed() }), note('Below zero goes inside. Nice for frames and walls.'));
   if (sk.tool === 'line' && sk.pen.length > 1) out.push(btn('check', 'Stop the line here', () => { endPen(); panel(); }, 'big alt'));
@@ -816,16 +1319,16 @@ function tools() {
     const s = (k, ic, n, sm) => one(k, ic, n, () => setTool(k), sk.tool === k, sm);
     const extra = ['bend', 'corner', 'trim', 'outline'];
     if (extra.includes(sk.tool)) moreOpen = true;
-    t.replaceChildren(s('shapes', 'shapes', 'Shapes'), s('line', 'line', 'Line'), s('free', 'free', 'Freehand'), s('move', 'move', 'Move'), s('color', 'color', 'Color in'),
+    t.replaceChildren(s('shapes', 'shapes', 'Shapes'), s('line', 'line', 'Line'), s('free', 'free', 'Freehand'), one('text', 'text', 'Text', () => textTool(), sk.tool === 'text'), s('move', 'move', 'Move'), s('color', 'color', 'Color in'),
       ...(moreOpen ? [s('bend', 'bend', 'Bend', 1), s('corner', 'corner', 'Round corner', 1), s('trim', 'trim', 'Trim', 1), s('outline', 'outline', 'Outline', 1)] : []), one('more', moreOpen ? 'close' : 'more', moreOpen ? 'Fewer' : 'More', () => { moreOpen = !moreOpen; if (!moreOpen && extra.includes(sk.tool)) setTool('move'); tools(); }));
     if (moreOpen && t.scrollWidth > t.clientWidth) t.querySelector('.on')?.scrollIntoView({ inline: 'center', block: 'nearest' });
   } else {
-    const open = $('shelf').hidden ? '' : $('shelf').dataset.k, f = act && F(), go = (fn) => () => { shut(); closeBoard(); fn(); };
+    const open = $('shelf').hidden ? '' : $('shelf').dataset.k, f = act && F(), go = (fn) => () => { shut(); closeBoard(); dropPlacing(); fn(); };
     t.replaceChildren(one('draw', 'draw', 'Draw', go(() => (sel?.k === 'face' ? startDraw(sel.ref) : !P.feats.length ? startDraw('bed') : setArm('draw'))), arm === 'draw'),
       one('pull', 'pull', 'Push / Pull', go(() => (sel?.k === 'face' ? addStep({ t: 'face', f: sel.ref, h: 5 }).then(commit) : setArm('pull'))), arm === 'pull' || f?.t === 'face'),
       one('round', 'roundE', 'Round', go(() => (sel?.k === 'edge' ? addStep({ t: 'round', e: [sel.ref], r: 3 }).then(commit) : setArm('round'))), arm === 'round' || f?.t === 'round'),
-      one('solid', 'solid', 'Add a shape', async () => { closeBoard(); if (act) { await finish(true); update(); } arm = ''; panel(); notes(); solidShelf(); }, open === 'solid' || f?.t === 'solid'),
-      one('more', 'more', 'More tools', async () => { closeBoard(); if (act) { await finish(true); update(); } arm = ''; panel(); notes(); moreShelf(); }, open === 'more'));
+      one('solid', 'solid', 'Add a shape', async () => { closeBoard(); dropPlacing(); if (act) { await finish(true); update(); } arm = ''; panel(); notes(); solidShelf(); }, open === 'solid' || !!placing || f?.t === 'solid'),
+      one('more', 'more', 'More tools', async () => { closeBoard(); dropPlacing(); if (act) { await finish(true); update(); } arm = ''; panel(); notes(); moreShelf(); }, open === 'more'));
   }
   $('zoom').replaceChildren(h('button', { id: 'bSnap', class: snapOn ? 'on' : '', role: 'switch', 'aria-checked': String(snapOn), html: icon('magnet'), onclick: () => { snapOn = !snapOn; store.set('snap', snapOn); tools(); } }, 'Snap'), btn('home', '', () => (sk ? (S3.view = fitView(), S3.look2D()) : S3.home()), 'ic', { 'aria-label': 'Back to the usual view', id: 'bView' }));
 }
@@ -864,6 +1367,7 @@ async function saveFile() {
 
 // ---------- start screen ----------
 function home() {
+  dropPlacing(); gz = null; S3?.setTool(null);
   if (P) { if (sk) leaveSketch(); if (act) { const f = F(); if (f?.t === 'draw' && !f.paths.length) P.feats = P.feats.filter((q) => q !== f); act = null; } closeBoard(); save(true); }
   P = null; sel = null; arm = ''; cur = null; shut(); clearTimeout(saveT);
   $('studio').hidden = true; $('home').hidden = false;
@@ -876,7 +1380,7 @@ function home() {
 }
 async function open(d, tip) {
   P = d ? { th: {}, ...structuredClone(d) } : { id: uid(), name: 'My build', color: COLORS[0], feats: [], th: {} };
-  act = null; sel = null; arm = ''; hist = []; hi = -1; results = []; cur = null; hover = -1;
+  act = null; sel = null; arm = ''; hist = []; hi = -1; results = []; cur = null; hover = -1; gz = null; placing = null; settled = Promise.resolve();
   $('home').hidden = true; $('studio').hidden = false;
   $('name').value = P.name;
   if (!S3) { S3 = new Scene($('three')); S3.ondraw = overlay; S3.onsize = () => sk && S3.look2D(); wire(); }
@@ -899,10 +1403,12 @@ function wire() {
   c.addEventListener('pointerdown', (e) => { down = down ? 'many' : { x: e.clientX, y: e.clientY, id: e.pointerId, b: e.button }; if (!$('shelf').hidden && !sk) { shut(); tools(); } document.activeElement?.blur?.(); });
   addEventListener('pointerup', (e) => { const d = down; if (e.isPrimary !== false) down = null; if (!d || d === 'many' || d.id !== e.pointerId || d.b || sk || bd || e.type !== 'pointerup') return; if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < (touchy(e) ? 9 : 5)) tap(e); });
   addEventListener('pointercancel', () => { down = null; });
-  c.addEventListener('pointermove', (e) => { if (touchy(e) || down || sk || bd || act || (arm && arm !== 'round')) { if (hover >= 0) { hover = -1; overlay(); } return; } const i = S3.edge(e, cur, arm === 'round' ? 16 : 8); if (i !== hover) { hover = i; overlay(); } });
+  c.addEventListener('pointermove', (e) => { if (touchy(e) || down || sk || bd || act || placing || (arm && arm !== 'round')) { if (hover >= 0) { hover = -1; overlay(); } return; } const i = S3.edge(e, cur, arm === 'round' ? 16 : 8); if (i !== hover) { hover = i; overlay(); } });
   c.addEventListener('contextmenu', (e) => e.preventDefault());
   $('arrow').addEventListener('pointerdown', dragArrow);
-  $('mv').innerHTML = icon('mv'); $('mv').addEventListener('pointerdown', dragMove);
+  $('over').addEventListener('pointerdown', grabHandle);
+  $('three').addEventListener('pointerdown', grabBody, true);
+  c.addEventListener('pointermove', (e) => { if (placing && !touchy(e) && !down) hoverPlace(e); });
   $('sizeV').addEventListener('change', () => { const a = axis(), v = +$('sizeV').value; if (!a?.set || !Number.isFinite(v)) return; a.set(clamp(a.v < 0 && v > 0 ? -v : v, -400, 400)); $('sizeV').blur(); overlay(); if (bd) panel(); else { build(); commit(); panel(); } });
   const cv = $('cv');
   cv.addEventListener('pointerdown', pageDown); cv.addEventListener('pointermove', pageMove); cv.addEventListener('pointerup', pageUp);
@@ -918,7 +1424,7 @@ addEventListener('keydown', (e) => {
   if (!P || /INPUT|TEXTAREA/.test(e.target.tagName)) { if (e.key === 'Enter') e.target.blur?.(); return; }
   if (!$('sheet').hidden) { if (e.key === 'Escape') $('sheet').hidden = true; return; }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); go(e.shiftKey ? 1 : -1); } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); go(1); } else if (e.key === 'Escape') {
-    if (sk) { if (sk.pen.length) { endPen(); panel(); } else { sk.sel = null; drawPage(); panel(); } } else if (bd) { closeBoard(); update(); } else if (act) finish(); else { sel = null; arm = ''; shut(); update(); }
+    if (sk) { if (sk.pen.length) { endPen(); panel(); } else { sk.sel = null; drawPage(); panel(); } } else if (bd) { closeBoard(); update(); } else if (placing) { dropPlacing(); update(); } else if (act) finish(); else { sel = null; arm = ''; shut(); update(); }
   } else if (e.key === 'Enter' && sk?.pen.length) { endPen(); panel(); } else if ((e.key === 'Delete' || e.key === 'Backspace') && sk?.sel) removePath();
 });
 addEventListener('pagehide', () => save(true));

@@ -1,7 +1,7 @@
 // Lines, arcs and curves on a flat page: making shapes, bending, rounding, trimming and snapping.
 // A path is { id, c: closed, s: [x, y], g: [segments], gen? }. A segment ends at p: L straight, A arc through m, C curve with handles a and b.
 // gen remembers which ready-made shape it is, so its sizes can still be changed.
-import { SHAPES, closeStroke, smoothCurve, uid } from '../geo.js';
+import { SHAPES, app, bounds, closeStroke, copies, flatten, smoothCurve, uid } from '../geo.js';
 
 export const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 const lerp = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
@@ -95,7 +95,7 @@ export function fromFlat({ c, p }) {
 export function shape(k, x, y, d = {}, r = 0) { return regen({ id: uid(), gen: { k, x, y, r, ...KINDS[k].d, ...d } }); }
 export function regen(path) {
   const g = path.gen, a = rad(g.r || 0), c = Math.cos(a), s = Math.sin(a);
-  return { ...mapped(KINDS[g.k].make(g), ([x, y]) => [g.x + x * c - y * s, g.y + x * s + y * c]), id: path.id, gen: g };
+  return { ...mapped(KINDS[g.k].make(g), ([x, y]) => [g.x + x * c - y * s, g.y + x * s + y * c]), id: path.id, gen: g, ...(path.pat && { pat: path.pat }) };
 }
 /** Every point of a path through f. Only for moves, turns and even resizing, which keep arcs round. */
 export function mapped(path, f) {
@@ -107,7 +107,7 @@ export function moved(path, { d = [0, 0], k = 1, deg = 0, o = [0, 0] }) {
   if (!path.gen) return mapped(path, f);
   const [x, y] = f([path.gen.x, path.gen.y]), gen = { ...path.gen, x, y, r: (path.gen.r + deg) % 360 };
   for (const q of ['w', 'h', 'cr', 't']) if (gen[q]) gen[q] *= k;
-  return regen({ id: path.id, gen });
+  return regen({ id: path.id, gen, pat: path.pat });
 }
 export const free = (path) => { const { gen, ...p } = path; return gen ? whole(p) : p; };
 
@@ -210,15 +210,15 @@ export function pieceAt(paths, q, others = []) {
   return { ...n, lo, hi, show: part(s, g, lo, hi) };
 }
 export function trim(paths, { k, i, lo, hi }) {
-  const path = whole(free(paths[k])), n = path.g.length, sg = segs(path), { s, g } = sg[i], out = [];
+  const path = whole(free(paths[k])), n = path.g.length, sg = segs(path), { s, g } = sg[i], out = [], pat = path.pat && { pat: path.pat };
   const pre = lo > 1e-6 ? part(s, g, 0, lo) : null, post = hi < 1 - 1e-6 ? part(s, g, hi, 1) : null;
   if (path.c) { // opening a loop leaves one line, starting after the gap
     const run = [...(post ? [post] : []), ...Array.from({ length: n - 1 }, (_, j) => sg[(i + 1 + j) % n]), ...(pre ? [pre] : [])];
-    if (run.length) out.push({ id: path.id, c: false, s: run[0].s, g: run.map((q) => q.g) });
+    if (run.length) out.push({ id: path.id, ...pat, c: false, s: run[0].s, g: run.map((q) => q.g) });
   } else {
     const a = [...sg.slice(0, i), ...(pre ? [pre] : [])], b = [...(post ? [post] : []), ...sg.slice(i + 1)];
-    if (a.length) out.push({ id: path.id, c: false, s: a[0].s, g: a.map((q) => q.g) });
-    if (b.length) out.push({ id: uid(), c: false, s: b[0].s, g: b.map((q) => q.g) });
+    if (a.length) out.push({ id: path.id, ...pat, c: false, s: a[0].s, g: a.map((q) => q.g) });
+    if (b.length) out.push({ id: uid(), ...pat, c: false, s: b[0].s, g: b.map((q) => q.g) });
   }
   return [...paths.slice(0, k), ...out, ...paths.slice(k + 1)];
 }
@@ -234,7 +234,8 @@ export function join(paths, path) {
       const q = [[end(p), o.s, 0, 0], [end(p), end(o), 0, 1], [p.s, o.s, 1, 0], [p.s, end(o), 1, 1]].find(([a, b]) => dist(a, b) < 1e-4);
       if (!q) continue;
       const a = q[2] ? flip(p) : p, b = q[3] ? flip(o) : o;
-      p = { id: p.id, c: false, s: a.s, g: [...a.g, ...b.g] };
+      const pat = p.pat || o.pat;
+      p = { id: p.id, c: false, s: a.s, g: [...a.g, ...b.g], ...(pat && { pat }) };
       rest = rest.filter((z) => z !== o);
       go = true;
       break;
@@ -242,4 +243,46 @@ export function join(paths, path) {
   }
   if (!p.c && p.g.length > 1 && dist(p.s, end(p)) < 1e-4) { p = { ...p, c: true }; p.g[p.g.length - 1] = { ...p.g[p.g.length - 1], p: p.s }; }
   return [...rest, p];
+}
+
+// ---------- patterns ----------
+export const hasPat = (p) => !!p?.pat && p.pat.k !== 'none';
+/** Every copy a line's pattern makes, the line itself first. */
+export function repeated(path) {
+  if (!hasPat(path)) return path.words ? [{ ...path, pat: undefined }] : [path];
+  const { pat, gen, ...p } = path;
+  return copies({ pat }).map((m, i) => (i ? mapped(p, (q) => app(m, q[0], q[1])) : p));
+}
+/** All the lines on a page with their patterns drawn out. Copies of open lines join up where their ends meet. */
+export const expand = (paths) => paths.flatMap((p) => (p.words ? repeated(p).flatMap(letters) : !hasPat(p) ? [p] : p.c ? repeated(p) : repeated(p).reduce((l, q) => join(l, q), [])));
+
+// ---------- words ----------
+// Words are a box { words: { text, font, bend, gap, w, h, l: letter outlines round the box's middle } }, so they move and turn like any shape.
+/** `size` is how tall the box is. `loops` come from the studio's text tool, with y down. */
+export function wordPath(words, loops, { id = uid(), c = [0, 0], k = 1, deg = 0, pat }) {
+  const b = bounds(loops.map((l) => flatten(l, [1, 0, 0, 1, 0, 0], 0.05))), at = ([x, y]) => [F(x - b.cx), F(b.cy - y)];
+  const l = loops.map((q) => { const g = fromFlat(q); return mapped(g, at); });
+  return moved({ id, ...poly(rect(b.w, b.h)), words: { ...words, w: b.w, h: b.h, l }, ...(pat && { pat }) }, { d: c, k, deg });
+}
+/** From the letters' own space to the page, read off the box's corners. */
+function wordMap({ s, g, words: { w, h } }) {
+  const a = s, b = g[0].p, d = g[2].p, x = [(b[0] - a[0]) / w, (b[1] - a[1]) / w], y = [(d[0] - a[0]) / h, (d[1] - a[1]) / h], o = [(b[0] + d[0]) / 2, (b[1] + d[1]) / 2];
+  return (p) => [o[0] + p[0] * x[0] + p[1] * y[0], o[1] + p[0] * x[1] + p[1] * y[1]];
+}
+export const wordAt = (p) => ({ c: [(p.g[0].p[0] + p.g[2].p[0]) / 2, (p.g[0].p[1] + p.g[2].p[1]) / 2], k: dist(p.s, p.g[0].p) / p.words.w, deg: (Math.atan2(p.g[0].p[1] - p.s[1], p.g[0].p[0] - p.s[0]) * 180) / PI });
+export const letters = (p) => { const f = wordMap(p); return p.words.l.map((l) => mapped({ c: true, s: l.s, g: l.g }, f)); };
+/** Narrow strips across letters like O and A, left standing when words are cut right through. */
+export function islands(paths) {
+  const out = [];
+  for (const path of paths) if (path.words) {
+    const ls = path.words.l.map((l) => ({ p: points(l), b: box([l]) })), k = wordAt(path).k, w = Math.max(0.8, path.words.h * k * 0.03) / k / 2;
+    const isIn = (q, l) => { let c = false; for (let i = 0, j = l.length - 1; i < l.length; j = i++) { const a = l[i], b = l[j]; if ((a[1] > q[1]) !== (b[1] > q[1]) && q[0] < ((b[0] - a[0]) * (q[1] - a[1])) / (b[1] - a[1]) + a[0]) c = !c; } return c; };
+    for (const a of ls) {
+      const over = ls.filter((b) => b !== a && isIn(a.p[0], b.p));
+      if (over.length % 2 === 0) continue;
+      const o = over[0].b, x = (a.b[0] + a.b[2]) / 2, strip = poly([[x - w, o[1] - 0.2], [x + w, o[1] - 0.2], [x + w, o[3] + 0.2], [x - w, o[3] + 0.2]]);
+      for (const q of repeated(path)) { const f = wordMap(q), m = mapped(strip, f); out.push([m.s, ...m.g.slice(0, 3).map((g) => g.p)]); }
+    }
+  }
+  return out;
 }

@@ -1,31 +1,18 @@
 // The solid modeller behind Building Blocks. A design is a list of steps; this replays them on
 // OpenCascade (exact CAD solids) and hands back plain data to draw. It runs in a worker, see worker.js.
 import { OcctKernel } from '../../vendor/occt/index.js';
+import { BED, HOLES, add, app, cross, dir, dot, frameOf, inv, matrix, mul, patFrame, qAxis, qMul, repeats, same, seat, shiftBy, spots, tall, turnOf, unit, wayOf } from './place.js';
+import { expand, islands, moved } from './sketch.js';
 
 let K = null;
 const V = (p) => ({ x: p[0], y: p[1], z: p[2] }), A = (v) => [v.x, v.y, v.z];
-const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-const add = (a, b, k = 1) => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
-const len = (a) => Math.hypot(...a);
-const unit = (a) => { const l = len(a) || 1; return a.map((v) => v / l); };
-
 /** A problem worth telling her about, in plain words. */
 class Oops extends Error {}
 
 export async function init(createModule, wasm) { K = await OcctKernel.init({ createModule, wasm }); }
 
 // ---------- where things sit ----------
-/** The flat drawing page on a plane: x to the right, y up, n towards the viewer. */
-export function frameOf(n, d) {
-  n = unit(n);
-  const flat = Math.abs(n[2]) > 0.9999;
-  const x = flat ? [1, 0, 0] : unit(cross([0, 0, 1], n));
-  return { o: n.map((v) => v * d), x, y: cross(n, x), n };
-}
-const matrix = (f) => [f.x[0], f.y[0], f.n[0], f.o[0], f.x[1], f.y[1], f.n[1], f.o[1], f.x[2], f.y[2], f.n[2], f.o[2]];
 const place = (s, f) => K.transform(s, matrix(f));
-const BED = { o: [0, 0, 0], x: [1, 0, 0], y: [0, 1, 0], n: [0, 0, 1] };
 
 function planeOf(face) {
   if (K.surfaceType(face) !== 'plane') return null;
@@ -43,7 +30,7 @@ function follow(p, names, planes) {
 }
 function findFace(st, ref) {
   if (!st.shape) throw new Oops('The face for this step is gone.');
-  const p = follow(ref.p, ref.k && [ref.k], st.planes), vtx = K.makeVertex(...p);
+  const g0 = st.planes.get(ref.k), p = g0 && Math.abs(dot(g0.n, ref.n)) > 0.999 ? follow(ref.p, [ref.k], st.planes) : ref.p, vtx = K.makeVertex(...p);
   let best = null, bd = Infinity;
   for (const f of K.getSubShapes(st.shape, 'face')) {
     const g = planeOf(f);
@@ -52,11 +39,23 @@ function findFace(st, ref) {
     if (d < bd) { bd = d; best = { face: f, ...g }; }
   }
   if (!best || bd > 25) throw new Oops('The face for this step is gone.');
-  return best;
+  return { ...best, p };
+}
+/** A spot on a curved side, moved in or out along its own direction if the build under it has changed size. */
+function onSkin(st, f) {
+  if (!st.shape) return f;
+  const skin = K.getSubShapes(st.shape, 'shell'), gap = (p) => { const v = K.makeVertex(...p); return Math.min(...skin.map((s) => K.distanceBetween(v, s))); };
+  if (gap(f.o) < 0.02) return f;
+  for (const way of [1, -1]) {
+    let t = 0;
+    for (let i = 0; i < 40 && t < 60; i++) { const d = gap(add(f.o, f.n, way * t)); if (d < 0.005) return { ...f, o: add(f.o, f.n, way * t) }; t += d; }
+  }
+  return f;
 }
 function pageFor(st, on) {
   if (on === 'bed') return { frame: BED, where: 'bed' };
   if (on.board) return { frame: on.board, where: 'board' };
+  if (on.spot) return { frame: onSkin(st, on.spot), where: 'spot' };
   const f = findFace(st, on);
   return { frame: frameOf(f.n, f.d), where: 'face', face: f.face };
 }
@@ -108,7 +107,8 @@ const inside = (loop, x, y) => { let c = false; for (let i = 0, j = loop.length 
 const offLine = (p, a, b) => { const x = b[0] - a[0], y = b[1] - a[1], t = Math.max(0, Math.min(1, ((p[0] - a[0]) * x + (p[1] - a[1]) * y) / (x * x + y * y || 1))); return Math.hypot(a[0] + x * t - p[0], a[1] + y * t - p[1]); };
 
 /** Every closed area the lines make, each a face on the page. Lines that cross split each other. */
-function cellsOf(paths, extra = []) {
+function cellsOf(drawn, extra = [], bars = []) {
+  const paths = expand(drawn);
   const edges = paths.flatMap(pathEdges);
   if (!edges.length) return [];
   const S = 5000, c = [[-S, -S], [S, -S], [S, S], [-S, S]];
@@ -118,7 +118,7 @@ function cellsOf(paths, extra = []) {
   const within = (a, b) => a !== b && a.every((p) => inside(b, p[0], p[1]) || b.some((q, i) => i && offLine(p, b[i - 1], q) < 0.01));
   const depth = closed.map((a) => closed.filter((b) => within(a, b) && !within(b, a)).length);
   const out = [];
-  for (const f of K.getSubShapes(K.split(big, [...edges, ...extra], { fuzzyValue: 1e-4 }), 'face')) {
+  for (const f of K.getSubShapes(K.split(big, [...edges, ...extra, ...bars.flatMap((b) => pathEdges({ c: true, s: b[0], g: b.slice(1).map((p) => ({ t: 'L', p })) }))], { fuzzyValue: 1e-4 }), 'face')) {
     const b = K.getBoundingBox(f);
     if (b.xmax - b.xmin > S) continue;
     const m = K.meshShape(f, { linearDeflection: 0.1, angularDeflection: 0.3 });
@@ -129,7 +129,7 @@ function cellsOf(paths, extra = []) {
       area += a;
       if (a > best) { best = a; at = [(p[0] + q[0] + r[0]) / 3, (p[1] + q[1] + r[1]) / 3]; }
     }
-    if (!at || area < 0.01) continue;
+    if (!at || area < 0.01 || bars.some((b) => inside(b, ...at))) continue;
     const outer = K.outerWire(f), holes = K.getSubShapes(f, 'wire').filter((w) => !K.isSame(w, outer));
     const loops = [outer, ...holes].map((w) => chain(flat(w)));
     const isLoop = (l) => l.length > 2 && Math.hypot(l[0][0] - l[l.length - 1][0], l[0][1] - l[l.length - 1][1]) < 0.02;
@@ -142,8 +142,8 @@ function cellsOf(paths, extra = []) {
   return out;
 }
 const chosen = (cells, picks) => (picks ? cells.filter((c) => picks.some((p) => c.loops[0] && c.loops.reduce((n, l) => n + inside(l, ...p), 0) === 1)) : cells.filter((c) => c.solid));
-function facesFor(paths, picks, extra) {
-  const cs = chosen(cellsOf(paths, extra), picks);
+function facesFor(paths, picks, extra, bars) {
+  const cs = chosen(cellsOf(paths, extra, bars), picks);
   if (!cs.length) throw new Oops('Close a shape first, then it can be pulled.');
   if (cs.length === 1) return [cs[0].face];
   return K.getSubShapes(K.unifySameDomain(K.fuseAll(cs.map((c) => c.face))), 'face');
@@ -159,7 +159,14 @@ const extraFor = (page, paths) => (paths.some((p) => !p.c) ? faceOnPage(page) : 
 // ---------- solids ----------
 const solidsOf = (s) => (s ? K.getSubShapes(s, 'solid') : []);
 const gather = (l) => (l.length === 1 ? l[0] : K.makeCompound(l));
-const tidy = (s) => { let u = s; try { const t = K.unifySameDomain(s); if (Math.abs(K.getVolume(t) - K.getVolume(s)) < 1e-3 * Math.abs(K.getVolume(s)) + 1e-6) u = t; } catch { /* keep the untidied one */ } const l = solidsOf(u); return l.length ? gather(l) : null; };
+/** Volume from the triangles. The exact sum can take a minute on a flower of curved petals. */
+function bulk(s) {
+  const { positions: p, indices: t } = K.meshShape(s, { linearDeflection: 0.05, angularDeflection: 0.2 });
+  let v = 0;
+  for (let i = 0; i < t.length; i += 3) { const a = t[i] * 3, b = t[i + 1] * 3, c = t[i + 2] * 3; v += p[a] * (p[b + 1] * p[c + 2] - p[b + 2] * p[c + 1]) + p[a + 1] * (p[b + 2] * p[c] - p[b] * p[c + 2]) + p[a + 2] * (p[b] * p[c + 1] - p[b + 1] * p[c]); }
+  return v / 6;
+}
+const tidy = (s) => { let u = s; try { const t = K.unifySameDomain(s), v = bulk(s); if (Math.abs(bulk(t) - v) < 5e-3 * Math.abs(v) + 0.01) u = t; } catch { /* keep the untidied one */ } const l = solidsOf(u); return l.length ? gather(l) : null; };
 function combine(st, tool, cut) {
   if (cut) {
     if (!st.shape) throw new Oops("There's nothing to cut yet.");
@@ -221,10 +228,29 @@ const SOLIDS = {
   screw: ({ w, h }) => K.rotate(upright(turn([[0, -0.01], [w, -0.01], [w / 2, w / 2], [w / 2, h], [0, h]])), { point: V([0, 0, 0]), direction: V([1, 0, 0]) }, Math.PI),
   round: ({ w, h }) => K.translate(K.makeCylinder(w / 2, h), 0, 0, -h),
 };
-const HOLES = new Set(['screw', 'round']);
+/** A ready-made shape in its own space. Ones that go into the page are upside down; holes that lean start higher up, so they open cleanly. */
+function solidAt(f, d, lean) {
+  const hole = HOLES.has(f.k), s = SOLIDS[f.k](d);
+  if (hole) return lean ? K.fuse(s, K.translate(K.makeCylinder(f.k === 'screw' ? d.w : d.w / 2, d.w * 2 + 0.02), 0, 0, -0.01)) : s;
+  const w = wayOf(f);
+  return w < 0 ? K.mirror(s, V([0, 0, 0]), V([0, 0, 1])) : w ? s : K.translate(s, 0, 0, -tall(f.k, d) / 2);
+}
+/** The copies a pattern makes of a solid that already sits in the world. */
+function copied(s, pat, frame) {
+  if (!pat || pat.k === 'none') return [s];
+  const at = (x, y) => V(app(matrix(frame), [x, y, 0])), n = V(frame.n), c = [pat.cx || 0, pat.cy || 0], out = [s], r = ((pat.a || 0) * Math.PI) / 180;
+  if (pat.k === 'circle') for (let i = 1; i < pat.n; i++) { const k = 1 - ((pat.shrink || 0) / 100) * (i / pat.n), t = K.rotate(s, { point: at(...c), direction: n }, (2 * Math.PI * i) / pat.n); out.push(k < 0.999 ? K.scale(t, at(...c), k) : t); }
+  if (pat.k === 'row') { const v = dir(matrix(frame), pat.way === 'down' ? [-Math.sin(r), Math.cos(r), 0] : [Math.cos(r), Math.sin(r), 0]); for (let i = 1; i < pat.n; i++) out.push(K.translate(s, ...v.map((q) => q * pat.gap * i))); }
+  if (pat.k === 'mirror') {
+    const flip = (q, ud) => K.mirror(q, at(...c), V(dir(matrix(frame), ud ? [-Math.sin(r), Math.cos(r), 0] : [Math.cos(r), Math.sin(r), 0])));
+    if (pat.way !== 'ud') out.push(flip(s, false));
+    if (pat.way !== 'lr') out.push(...out.map((q) => flip(q, true)));
+  }
+  return out;
+}
 
 /** Try the size asked for; if the corner is too tight, find the biggest that fits. */
-function largest(want, make, good = (s) => K.getVolume(s) > 1e-6) {
+function largest(want, make, good = (s) => bulk(s) > 1e-6) {
   let err;
   const ok = (v) => { const m = K.checkpoint(); try { const s = make(v); if (s && K.isValid(s) && good(s)) return s; } catch (e) { err = e; } K.releaseSince(m); return null; };
   const s = ok(want);
@@ -236,6 +262,13 @@ function largest(want, make, good = (s) => K.getVolume(s) > 1e-6) {
   return [t, v];
 }
 
+/** The separate part a step means: the one nearest the spot that was tapped. */
+function partOf(st, f) {
+  const all = solidsOf(st.shape);
+  if (!all.length) throw new Oops('The part for this step is gone.');
+  const v = K.makeVertex(...f.at), d = all.map((s) => K.distanceBetween(v, s)), i = d.indexOf(Math.min(...d));
+  return { i, me: all[i], rest: all.filter((_, j) => j !== i) };
+}
 const STEPS = {
   draw(st, f) {
     const page = pageFor(st, f.on), extra = extraFor(page, f.paths);
@@ -250,13 +283,18 @@ const STEPS = {
     const cut = f.op ? f.op === 'cut' : page.where === 'face' && f.h < 0;
     const h = f.thru ? -span(st) : f.h;
     if (Math.abs(h) < 0.01) return null;
-    const fs = facesFor(f.paths, f.picks, extra);
+    const bars = f.thru ? islands(f.paths) : []; // thin bars hold the middles of letters
+    const fs = facesFor(f.paths, f.picks, extra, f.picks ? [] : bars);
     let s, twist;
     if (f.how === 'twist' && Math.abs(f.turn) > 0.5) {
       const b = K.getBoundingBox(gather(fs)), mid = [(b.xmin + b.xmax) / 2, (b.ymin + b.ymax) / 2];
       s = joined(fs.map((c) => twisted(c, h, f.turn, mid)));
       if (!st.shape && fs.length === 1 && K.subShapeCount(fs[0], 'wire') === 1) twist = { face: fs[0], h, turn: f.turn, mid, frame: page.frame };
-    } else s = joined(fs.map((c) => K.extrude(c, 0, 0, h)));
+    } else {
+      const back = f.thru ? 0 : Math.sign(h) * (f.back || 0); // it can reach the other way too
+      s = joined(fs.map((c) => K.extrude(back ? K.translate(c, 0, 0, -back) : c, 0, 0, h + back)));
+    }
+    if (f.picks && bars.length) s = K.cut(s, joined(bars.map((q) => K.extrude(poly(q), 0, 0, h))));
     return { tool: place(s, page.frame), cut, twist };
   },
   face(st, f) {
@@ -265,11 +303,16 @@ const STEPS = {
     return { tool: K.extrude(g.face, ...g.n.map((v) => v * h)), cut: h < 0 };
   },
   solid(st, f) {
-    const page = pageFor(st, f.on), hole = HOLES.has(f.k), d = { ...f.d };
+    const page = pageFor(st, f.on), hole = HOLES.has(f.k), d = { ...f.d }, q = turnOf(f);
     if (hole && f.thru) d.h = span(st);
-    let s = K.translate(K.rotate(SOLIDS[f.k](d), { point: V([0, 0, 0]), direction: V([0, 0, 1]) }, ((f.r || 0) * Math.PI) / 180), f.u, f.v, 0);
-    if (f.op === 'cut' && !hole) s = K.mirror(s, V([0, 0, 0]), V([0, 0, 1])); // cutting goes into the face, not out of it
-    return { tool: place(s, page.frame), cut: hole || f.op === 'cut' };
+    const s = place(K.transform(solidAt(f, d, page.where === 'spot' || Math.hypot(q[0], q[1]) > 0.01), seat(f)), page.frame);
+    const parts = copied(s, f.pat, patFrame(f.on, page.frame));
+    return { tool: joined(parts), parts, cut: hole || f.op === 'cut' };
+  },
+  part(st, f) {
+    const { me, rest } = partOf(st, f), parts = copied(K.transform(me, seat(f)), f.pat, BED), all = joined(parts);
+    const shape = rest.length ? tidy(K.fuse(gather(rest), all)) : gather(solidsOf(all));
+    return { shape, parts, joins: solidsOf(shape).length < rest.length + solidsOf(all).length };
   },
   round(st, f) {
     if (!st.shape) throw new Oops("There's nothing to round yet.");
@@ -335,9 +378,11 @@ function step(prev, f) {
   try {
     const r = STEPS[f.t](prev, f);
     if (r) {
-      if (r.tool) {
-        K.getSubShapes(r.tool, 'face').forEach((q, i) => { const g = planeOf(q); if (g) st.planes.set(`${f.id}.${i}`, g); });
-        st.shape = combine(prev, r.tool, r.cut);
+      if (r.tool || r.parts) {
+        // each copy names its own sides, so names stay put when a pattern is added later
+        (r.parts || [r.tool]).forEach((t, c) => K.getSubShapes(t, 'face').forEach((q, i) => { const g = planeOf(q); if (g) st.planes.set(`${f.id}.${c ? c + '_' : ''}${i}`, g); }));
+        st.shape = r.shape || combine(prev, r.tool, r.cut);
+        st.joins = r.joins || (f.t === 'solid' && f.on === 'bed' && !r.cut && !!prev.shape && solidsOf(st.shape).length <= solidsOf(prev.shape).length);
       } else st.shape = r.shape;
       st.used = r.used; st.twist = r.twist;
       K.getSubShapes(st.shape, 'face').forEach((q, i) => { const g = planeOf(q); if (g && ![...st.planes.values()].some((o) => samePlane(o, g))) st.planes.set(`${f.id}.r${i}`, g); });
@@ -384,30 +429,139 @@ function edgeInfo(shape, edges, planes) {
 function describe(st, dev = 0.06, ang = 0.22) {
   if (!st.shape) return null;
   const s = st.shape, m = K.meshShape(s, { linearDeflection: dev, angularDeflection: ang }), faces = K.getSubShapes(s, 'face'), edges = K.getSubShapes(s, 'edge');
-  const out = [], gi = m.faceGroupsIndexed;
+  const out = [], gi = m.faceGroupsIndexed, piece = [], rim = [];
+  solidsOf(s).forEach((q, i) => { K.subShapesIndexed(s, q, 'face').forEach((j) => { piece[j] = i; }); K.subShapesIndexed(s, q, 'edge').forEach((j) => { rim[j] = i; }); });
   for (let i = 0; i * 3 < m.faceGroups.length; i++) {
     const fi = gi ? gi[i] : i, g = planeOf(faces[fi]);
     let k = null;
     if (g) for (const [n, o] of st.planes) if (samePlane(o, g)) { k = n; break; }
-    out.push({ a: m.faceGroups[i * 3], n: m.faceGroups[i * 3 + 1], plane: g, k, wires: g ? K.subShapeCount(faces[fi], 'wire') : 0 });
+    out.push({ a: m.faceGroups[i * 3], n: m.faceGroups[i * 3 + 1], plane: g, k, wires: g ? K.subShapeCount(faces[fi], 'wire') : 0, s: piece[fi] || 0 });
   }
   const info = edgeInfo(s, edges, st.planes), w = K.wireframe(s, { source: 'triangulation' }), lines = [];
   for (let i = 0; i * 3 < w.edgeGroups.length; i++) {
-    const e = info[w.edgeGroupsIndexed ? w.edgeGroupsIndexed[i] : i];
+    const ei = w.edgeGroupsIndexed ? w.edgeGroupsIndexed[i] : i, e = info[ei];
     if (!e || e.smooth) continue;
-    lines.push({ pts: Array.from(w.points.subarray(w.edgeGroups[i * 3], w.edgeGroups[i * 3] + w.edgeGroups[i * 3 + 1])), p: e.p, k: e.k, round: e.round });
+    lines.push({ pts: Array.from(w.points.subarray(w.edgeGroups[i * 3], w.edgeGroups[i * 3] + w.edgeGroups[i * 3 + 1])), p: e.p, k: e.k, round: e.round, s: rim[ei] || 0 });
   }
   const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity], P = m.positions;
   for (let i = 0; i < P.length; i++) { const k = i % 3; if (P[i] < b[k]) b[k] = P[i]; if (P[i] > b[k + 3]) b[k + 3] = P[i]; }
   return { pos: m.positions.slice(), nor: m.normals.slice(), idx: m.indices.slice(), faces: out, edges: lines, box: b, pieces: K.subShapeCount(s, 'solid') };
 }
 
+const NONE = { shape: null, planes: new Map() };
+const before = (i) => states[i - 1] || NONE;
+/** How far a point is from the outside of a solid. */
+const away = (shape, p) => { const v = K.makeVertex(...p); return Math.min(...K.getSubShapes(shape, 'shell').map((s) => K.distanceBetween(v, s))); };
+/** A moved drawing page: the same steps' lines, spots and turns in the new page's coordinates. `m` is flat on the page. */
+function onNewPage(f, m) {
+  const deg = (Math.atan2(m[4], m[0]) * 180) / Math.PI, d = [m[3], m[7]], at = (p) => app(m, [p[0], p[1], 0]).slice(0, 2);
+  const pat = (p) => { if (!p) return p; const q = { ...p }; if (p.k === 'circle' || p.k === 'mirror') [q.cx, q.cy] = at([p.cx || 0, p.cy || 0]); if (p.k !== 'circle') q.a = ((p.a || 0) + deg) % 360; return q; };
+  if (f.t === 'draw') return { ...f, picks: f.picks && f.picks.map(at), paths: f.paths.map((p) => { const q = moved(p, { deg, d }); return q.pat ? { ...q, pat: pat(p.pat) } : q; }) };
+  const [u, v] = at([f.u, f.v]), { r, ...g } = f;
+  return { ...g, u, v, q: qMul(qAxis([0, 0, 1], deg), turnOf(f)), ...(f.pat && { pat: pat(f.pat) }) };
+}
+
+/** A step's pieces as they sit after it, one for each copy. */
+const ownParts = (st, f) => STEPS[f.t](st, f).parts;
+
 export const api = {
+  /** A ready-made shape on its own, to show while it is being moved. */
+  shape(k, d, op, way) {
+    const m = K.checkpoint();
+    try { const q = K.meshShape(solidAt({ k, op, way }, d), { linearDeflection: 0.08, angularDeflection: 0.22 }); return { pos: q.positions.slice(), nor: q.normals.slice(), idx: q.indices.slice() }; } finally { K.releaseSince(m); }
+  },
+  /** Which separate part a step means, counted the way the model's faces count them. */
+  part(feats, f) { const st = replay(feats), m = K.checkpoint(); try { return partOf(st, f).i; } catch { return -1; } finally { K.releaseSince(m); } },
+  /** Which ready-made shape is under a spot on the build? The latest one wins. `alone`: it is a whole part by itself. `again`: the last step moved this part. */
+  owner(feats, p) {
+    const st = replay(feats), m = K.checkpoint();
+    let again = false;
+    try {
+      for (let i = feats.length - 1; i >= 0; i--) {
+        if (feats[i].t === 'part' && !states[i].err) { // it was carried here: look for it where it came from
+          const w = spots(feats[i], BED).find((q, c) => away(STEPS.part(before(i), feats[i]).parts[c], p) < 0.05);
+          if (w) { p = app(inv(w), p); if (i === feats.length - 1) again = true; }
+        } else if (feats[i].t === 'solid' && !states[i].err) try {
+          const t = STEPS.solid(before(i), feats[i]);
+          if (away(t.tool, p) < 0.05) { const v = bulk(t.parts[0]); return { id: feats[i].id, again, alone: !t.cut && solidsOf(st.shape).some((q) => Math.abs(bulk(q) - v) < v * 0.002) }; }
+        } catch { /* not this one */ }
+      }
+      return { id: null, again, alone: false };
+    } finally { K.releaseSince(m); }
+  },
+  /** Let a shape fall towards its page until it touches something. `low` is its lowest spot when it isn't lifted. Returns the lift. */
+  drop(feats, f, low) {
+    const st = replay(feats), m = K.checkpoint();
+    try {
+      const page = pageFor(st, f.on), n = page.frame.n, up = n[2] > 0.999, floor = up ? -(page.frame.o[2] + low) : -low;
+      if (!st.shape) return { z: floor };
+      const flat = { ...f, z: 0, pat: null }, part = f.t === 'part' && partOf(st, f), base = part ? part.rest.length && gather(part.rest) : st.shape;
+      if (!base) return { z: floor };
+      const s = part ? K.transform(part.me, seat(flat)) : STEPS.solid(st, flat).tool, gap = (z) => K.distanceBetween(K.translate(s, ...n.map((v) => v * z)), base);
+      let z = f.z || 0;
+      if (gap(z) < 0.004) { const b = K.getBoundingBox(base); z = Math.max(...[0, 1, 2, 3, 4, 5, 6, 7].map((k) => dot(n, [k & 1 ? b.xmax : b.xmin, k & 2 ? b.ymax : b.ymin, k & 4 ? b.zmax : b.zmin]))) - dot(n, page.frame.o) - low + 1; }
+      for (let i = 0; i < 80; i++) {
+        const d = gap(z);
+        if (d < 0.004) { // touching at a point or along a line isn't enough to hold on
+          const t = K.translate(s, ...n.map((v) => v * z)), all = K.subShapeCount(K.unifySameDomain(K.fuse(base, t)), 'solid');
+          return { z: all > K.subShapeCount(base, 'solid') ? z - 0.5 : z, on: true };
+        }
+        if (z - d <= floor) { if (gap(floor) > 0.004) return { z: floor }; z = Math.max(floor, z - d); if (z === floor) return { z }; } else z -= d;
+      }
+      return { z };
+    } catch (e) { return { err: e.message }; } finally { K.releaseSince(m); }
+  },
+  /** Step `i` becomes `f`, a moved copy of itself. Later steps that were made on it go along. Returns the later steps. */
+  shift(feats, i, f) {
+    replay(feats);
+    const m = K.checkpoint(), later = feats.slice(i + 1);
+    try {
+      const old = feats[i], was = spots(old, pageFor(before(i), old.on).frame), now = spots(f, pageFor(before(i), f.on).frame);
+      const movers = ownParts(before(i), old).map((shape, c) => ({ id: old.id, shape, M: now[c] && mul(now[c], inv(was[c])) }));
+      if (movers.every((q) => q.M && same(q.M, shiftBy(0, 0, 0)))) return later;
+      const mover = (p, names) => {
+        let best = null, bd = 5;
+        for (const q of movers) { const d = away(q.shape, p); if (d < bd && (d < 0.03 || names.some((k) => k?.startsWith(q.id + '.')))) { bd = d; best = q; } }
+        return best?.M ? best : null;
+      };
+      return later.map((g, j) => {
+        const st = before(i + 1 + j), key = g.on ? 'on' : 'f', ref = g[key];
+        try {
+          if (g.t === 'part') {
+            const q = mover(g.at, []);
+            if (!q) return g;
+            const to = { ...g, at: app(q.M, g.at), c: app(q.M, g.c) }, a = spots(g, BED), b = spots(to, BED);
+            ownParts(st, g).forEach((shape, c) => movers.push({ id: g.id, shape, M: mul(b[c], mul(q.M, inv(a[c]))) }));
+            return to;
+          }
+          if (g.t === 'round') {
+            if (g.e === 'all') return g;
+            return { ...g, e: g.e.map((r) => { const p = follow(r.p, r.k, st.planes), q = mover(p, r.k || []); return q ? { ...r, p: app(q.M, p) } : r; }) };
+          }
+          if (ref?.spot) {
+            const s = onSkin(st, ref.spot), q = mover(s.o, []);
+            if (!q) return g;
+            const out = { ...g, on: { spot: { o: app(q.M, s.o), x: dir(q.M, s.x), y: dir(q.M, s.y), n: dir(q.M, s.n) } } };
+            movers.push({ id: g.id, shape: STEPS[g.t](st, g).tool, M: q.M });
+            return out;
+          }
+          if (!ref?.p) return g;
+          const face = findFace(st, ref), q = mover(face.p, [ref.k]);
+          if (!q) return g;
+          const p = app(q.M, face.p), n = unit(dir(q.M, face.n)), to = { ...ref, p, n };
+          const tool = ['draw', 'solid', 'face'].includes(g.t) && STEPS[g.t](st, g)?.tool;
+          if (tool) movers.push({ id: g.id, shape: tool, M: q.M });
+          if (key === 'f') return { ...g, f: to };
+          return { ...onNewPage(g, mul(inv(matrix(frameOf(n, dot(n, p)))), mul(q.M, matrix(frameOf(face.n, face.d))))), on: to };
+        } catch { return g; } // it was already in trouble
+      });
+    } catch (e) { console.warn('shift', e.message); return later; } finally { K.releaseSince(m); }
+  },
   build(feats) {
     const st = replay(feats);
     const m = K.checkpoint(), model = describe(st);
     K.releaseSince(m);
-    return { model, steps: states.slice(0, feats.length).map((q) => ({ err: q.err, used: q.used })) };
+    return { model, steps: states.slice(0, feats.length).map((q) => ({ err: q.err, used: q.used, joins: q.joins })) };
   },
   /** The page for a drawing made after `feats`, with the outline of the face it lies on. */
   page(feats, on) {
@@ -443,7 +597,7 @@ export const api = {
     if (d) for (let i = 2; i < d.pos.length; i += 3) d.pos[i] -= d.box[2];
     return d && { pos: d.pos, idx: d.idx };
   },
-  check(feats) { const st = replay(feats); return st.shape ? { valid: K.isValid(st.shape), volume: K.getVolume(st.shape), pieces: K.subShapeCount(st.shape, 'solid') } : null; },
+  check(feats) { const st = replay(feats); return st.shape ? { valid: K.isValid(st.shape), volume: bulk(st.shape), pieces: K.subShapeCount(st.shape, 'solid') } : null; },
 };
 /** A flat wire back into a path. Straight lines and arcs stay exact, other curves become short curves. */
 function readWire(w) {

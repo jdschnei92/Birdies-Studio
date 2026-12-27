@@ -47,7 +47,9 @@ export class Scene {
     const sheet = new THREE.Mesh(new THREE.PlaneGeometry(120, 120), new THREE.MeshBasicMaterial({ color: 0x2450d8, transparent: true, opacity: 0.14, side: THREE.DoubleSide, depthWrite: false }));
     this.board.add(this.grid(120, 0x7d97ea, 0x2450d8), sheet);
     this.props = new THREE.Group();
-    s.add(this.board, this.props);
+    this.tool = new THREE.Group(); this.toolGeo = new THREE.BufferGeometry();
+    this.ghostMat = new THREE.MeshBasicMaterial({ color: 0x2450d8, transparent: true, opacity: 0.35, depthWrite: false });
+    s.add(this.board, this.props, this.tool);
     this.ctl = new OrbitControls(this.cam, r.domElement);
     this.ctl.enableDamping = false;
     this.ctl.maxPolarAngle = Math.PI * 0.94;
@@ -120,12 +122,15 @@ export class Scene {
     this.draw();
   }
   /** Light up one flat face of a model. */
-  lightFace(m, i) {
+  lightFace(m, i) { this.lightFaces(m, i >= 0 ? [i] : []); }
+  lightFaces(m, list) {
     this.hi.geometry.dispose();
     this.hi.geometry = new THREE.BufferGeometry();
-    this.hi.visible = !!m && i >= 0;
+    this.hi.visible = !!m && list.length > 0;
     if (this.hi.visible) {
-      const f = m.faces[i], a = f.a, idx = m.idx.slice(a, a + f.n);
+      const idx = new Uint32Array(list.reduce((n, i) => n + m.faces[i].n, 0));
+      let at = 0;
+      for (const i of list) { const f = m.faces[i]; idx.set(m.idx.subarray(f.a, f.a + f.n), at); at += f.n; }
       this.hi.geometry.setAttribute('position', new THREE.BufferAttribute(m.pos, 3));
       this.hi.geometry.setIndex(new THREE.BufferAttribute(idx, 1));
     }
@@ -200,13 +205,13 @@ export class Scene {
     let mesh = this.mesh;
     if (m !== this.model) { // picking on the model as it was before this step
       const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.BufferAttribute(m.pos, 3)); g.setIndex(new THREE.BufferAttribute(m.idx, 1));
+      g.setAttribute('position', new THREE.BufferAttribute(m.pos, 3)); g.setAttribute('normal', new THREE.BufferAttribute(m.nor, 3)); g.setIndex(new THREE.BufferAttribute(m.idx, 1));
       mesh = new THREE.Mesh(g, this.mat);
     }
     const h = this.ray(e).intersectObject(mesh)[0];
     if (!h) return null;
     const at = h.faceIndex * 3, i = m.faces.findIndex((f) => at >= f.a && at < f.a + f.n);
-    return i < 0 ? null : { i, p: h.point.toArray(), dist: h.distance };
+    return i < 0 ? null : { i, p: h.point.toArray(), n: (h.normal || h.face.normal).toArray(), dist: h.distance };
   }
   /** The nearest edge within `reach` pixels that isn't hidden behind the model. */
   edge(e, m = this.model, reach = 12) {
@@ -241,6 +246,33 @@ export class Scene {
     const ray = this.ray(e).ray, w = v3(o).sub(ray.origin), d = v3(n), b = d.dot(ray.direction), den = 1 - b * b;
     if (den < 0.003) return null;
     return (b * ray.direction.dot(w) - d.dot(w)) / den;
+  }
+  /** Screen pixels to a millimetre at a point, and the direction from there to the viewer. */
+  perMm(p) { this.cam.updateMatrixWorld(); return this.h / 2 / (Math.max(1, -v3(p).applyMatrix4(this.cam.matrixWorldInverse).z) * Math.tan((this.cam.fov * Math.PI) / 360)); }
+  toCam(p) { return this.cam.position.clone().sub(v3(p)).normalize().toArray(); }
+
+  // ---------- the shape being moved ----------
+  /** Show a shape at some places in the world, without waiting for the modeller. look: 'on' like the build, 'ghost' see-through, 'off' only there to be grabbed. */
+  setTool(mesh, places = [], look = 'on') {
+    if (this.toolOf !== mesh) {
+      this.toolGeo.dispose(); this.toolGeo = new THREE.BufferGeometry(); this.toolOf = mesh;
+      if (mesh) { this.toolGeo.setAttribute('position', new THREE.BufferAttribute(mesh.pos, 3)); this.toolGeo.setAttribute('normal', new THREE.BufferAttribute(mesh.nor, 3)); this.toolGeo.setIndex(new THREE.BufferAttribute(mesh.idx, 1)); }
+    }
+    this.tool.clear();
+    if (mesh) for (const m of places) {
+      const o = new THREE.Mesh(this.toolGeo, look === 'ghost' ? this.ghostMat : this.mat);
+      o.matrixAutoUpdate = false; o.matrix.set(...m, 0, 0, 0, 1); o.visible = look !== 'off'; o.castShadow = look === 'on'; o.receiveShadow = true;
+      this.tool.add(o);
+    }
+    this.tool.updateMatrixWorld(true);
+    this.draw();
+  }
+  /** Is the pointer on that shape, and not on something in front of it? { c: which copy, p } */
+  onTool(e, m) {
+    const h = this.ray(e).intersectObjects(this.tool.children)[0];
+    if (!h) return null;
+    const f = this.face(e, m);
+    return f && f.dist < h.distance - 0.5 ? null : { c: this.tool.children.indexOf(h.object), p: h.point.toArray() };
   }
   setBoard(f) {
     this.board.visible = !!f;

@@ -19,6 +19,7 @@ To run it on a computer: `python3 -m http.server` in this folder, then open http
 `blocks.html` is a separate trial page for making solid things: draw on a flat side, push or pull it, draw on that, round the edges.
 
 - `js/blocks/app.js` the screens, `sketch.js` lines and arcs on a page, `scene.js` the 3D view
+- `js/blocks/place.js` where a shape sits, tilts and repeats; `handles.js` the Move, Turn and Size handles on the model
 - `js/blocks/engine.js` replays a build's steps on the CAD engine, in `worker.js`
 - `vendor/occt/wasm.js` is `occt-wasm.wasm` from the npm package occt-wasm 5.29.0, gzipped and base64 encoded, unchanged
 
