@@ -149,8 +149,8 @@ const resultOf = (id) => results.find((r) => r.id === id) || {};
 function update() { panel(); tools(); story(); lights(); return build(); }
 
 // ---------- steps ----------
-const NAMES = { draw: 'Drawing', face: 'Push or pull', solid: 'Shape', part: 'Moved part', round: 'Round', hollow: 'Hollow', lid: 'Lid', mirror: 'Mirror' };
-const ICONS = { draw: 'draw', face: 'pull', solid: 'solid', part: 'part', round: 'roundE', hollow: 'hollow', lid: 'lid', mirror: 'mirror' };
+const NAMES = { draw: 'Drawing', face: 'Push or pull', dome: 'Dome', solid: 'Shape', part: 'Moved part', round: 'Round', hollow: 'Hollow', lid: 'Lid', mirror: 'Mirror' };
+const ICONS = { draw: 'draw', face: 'pull', dome: 'dome', solid: 'solid', part: 'part', round: 'roundE', hollow: 'hollow', lid: 'lid', mirror: 'mirror' };
 /** Gather what the handles need for the step being changed: its page and the model before it. */
 async function prepare() {
   const f = F(), id = act?.id;
@@ -158,6 +158,7 @@ async function prepare() {
   const fs = before();
   if (f.t === 'draw' || f.t === 'solid') { const pg = await engine.call('page', fs, f.on); if (act?.id !== id) return; act.page = pg.err ? null : pg; }
   if (f.t === 'draw' && act.page) { const cs = (await engine.call('cells', fs, f.on, f.paths, f.picks)).filter((c) => c.on); if (act?.id !== id) return; act.cells = cs; const big = cs.sort((a, b) => b.area - a.area)[0]; act.mid = big ? big.at : [0, 0]; }
+  if (f.t === 'dome') { const pg = await engine.call('page', fs, f.f); if (act?.id !== id) return; act.page = pg.err ? null : pg; act.mid = act.page && (faceMid() || [0, 0]); }
   if (f.t === 'round') { const r = await engine.call('build', fs); if (act?.id === id) act.base = r.model; }
   if (movable(f)) await prepareMove(f, fs, id);
 }
@@ -179,7 +180,8 @@ async function finish(quiet) {
   await settled;
   if (!act) return;
   const f = F(), id = act.id;
-  if (f && ((f.t === 'draw' && !f.paths.length) || (f.t === 'face' && !f.h && !f.thru) || (f.t === 'part' && !f.u && !f.v && !f.z && !S.hasPat(f) && Math.abs(turnOf(f)[3]) > 0.99999))) P.feats = P.feats.filter((q) => q !== f);
+  if (f && ((f.t === 'draw' && !f.paths.length) || (f.t === 'face' && !f.h && !f.thru) || (f.t === 'dome' && !f.h) || (f.t === 'part' && !f.u && !f.v && !f.z && !S.hasPat(f) && Math.abs(turnOf(f)[3]) > 0.99999))) P.feats = P.feats.filter((q) => q !== f);
+  if (restT) { clearTimeout(restT); restT = 0; build(); }
   if (building) await building;
   if (act?.id !== id) return;
   S3.setTool(null); S3.lightFaces(null, []);
@@ -227,7 +229,7 @@ async function removeStep() {
 const refFace = (i, p, m = cur) => { const f = m.faces[i]; return { p, n: f.plane.n, ...(f.k && { k: f.k }) }; };
 const refEdge = (m, i) => { const e = m.edges[i]; return { p: e.p, k: e.k }; };
 const HINTS = {
-  draw: 'Tap a flat side to draw on it, or tap the table', pull: 'Tap a flat side to push or pull it', round: 'Tap an edge to round it', hollow: 'Tap the side that should be open', mirror: 'Tap the flat side to mirror across', place: 'Tap where it should go', board: 'Tap a flat side, or the table, to stand the page on',
+  draw: 'Tap a flat side to draw on it, or tap the table', pull: 'Tap a flat side to push or pull it', dome: 'Tap the flat side to puff up or press in', round: 'Tap an edge to round it', hollow: 'Tap the side that should be open', mirror: 'Tap the flat side to mirror across', place: 'Tap where it should go', board: 'Tap a flat side, or the table, to stand the page on',
 };
 async function setArm(k) {
   if (act) await finish(true);
@@ -256,11 +258,12 @@ async function tap(e) {
   if (arm) {
     if (face && !flat) { toast('That side is curved. Pick a flat one.'); return update(); }
     const on = face ? refFace(face.i, face.p) : 'bed', q = face ? null : S3.onPage(e, BEDF);
-    if (!face && (arm === 'pull' || arm === 'hollow' || arm === 'mirror')) { toast(cur ? 'Tap a flat side of your build.' : 'Make something first.'); return update(); }
+    if (!face && (arm === 'pull' || arm === 'dome' || arm === 'hollow' || arm === 'mirror')) { toast(cur ? 'Tap a flat side of your build.' : 'Make something first.'); return update(); }
     if (!face && (!q || Math.max(...q.map(Math.abs)) > 110)) return update();
     const k = arm;
     if (k === 'draw') return startDraw(on);
     if (k === 'pull') return addStep({ t: 'face', f: on, h: 5 }).then(commit);
+    if (k === 'dome') return addStep({ t: 'dome', f: on, h: 5 }).then(commit);
     if (k === 'hollow') return addStep({ t: 'hollow', f: on, w: 2 }).then(commit);
     if (k === 'mirror') return addStep({ t: 'mirror', f: on }).then(commit);
     if (k === 'board') return openBoard(on, face?.p || [...q, 0]);
@@ -297,6 +300,7 @@ function axis() {
   const f = act && F();
   if (!f) return null;
   if (f.t === 'face' && !f.thru) return { o: f.f.p, n: f.f.n, v: f.h, set: (v) => { f.h = v; } };
+  if (f.t === 'dome' && act.page) return { o: on3(act.page.frame, act.mid), n: act.page.frame.n, v: f.h, set: (v) => { f.h = clamp(v, -60, 60); } };
   if (f.t === 'draw' && act.page && f.how !== 'spin' && !f.thru) return { o: on3(act.page.frame, act.mid || [0, 0]), n: act.page.frame.n, v: f.h, set: (v) => { f.h = act.page.where === 'bed' ? Math.max(0.5, v) : v; } };
   return null;
 }
@@ -310,6 +314,7 @@ function overlay() {
     if (f?.t === 'round' && act.base) for (const e of act.base.edges) if (f.e !== 'all' && f.e.some((r) => Math.hypot(...r.p.map((v, j) => v - e.p[j])) < 0.01)) s += `<path class="e" d="${path3(e.pts)}"/>`;
     if (f?.t === 'draw' && act.page && act.cells) s += `<path class="sk" d="${act.cells.flatMap((c) => c.loops.map((l) => path3(l.flatMap((p) => on3(act.page.frame, p)), true))).join('')}"/>`;
   }
+  if (!sk && f?.t === 'dome' && act.page) s += `<path class="sk line" d="${ribs(f.h)}"/>`;
   if (!sk && movable(f)) s += handles(f);
   if (!sk && f?.t === 'draw' && act.page && f.back !== undefined && f.how === 'pull' && !f.thru) { const w = -(Math.sign(f.h) || 1), n = act.page.frame.n; s += backArrow(S3, on3(act.page.frame, act.mid || [0, 0], w * f.back), n.map((v) => v * w)); }
   const A = $('arrow'), Z = $('size');
@@ -328,6 +333,22 @@ function overlay() {
   $('over').innerHTML = s;
   if (sk) drawPage();
 }
+/** Where a dome is heading, shown while it is still being worked out: a curve each way across the side. */
+function ribs(v) {
+  const [mx, my] = act.mid, out = [];
+  for (const k of [0, 1]) {
+    const hits = act.page.lines.flatMap((l) => l.slice(1).flatMap((q, i) => { const p = l[i], a = p[1 - k] - [mx, my][1 - k], b = q[1 - k] - [mx, my][1 - k]; return a > 0 !== b > 0 ? [p[k] + ((q[k] - p[k]) * a) / (a - b) - [mx, my][k]] : []; }));
+    const a = Math.max(...hits.filter((q) => q < 0)), b = Math.min(...hits.filter((q) => q >= 0));
+    if (!Number.isFinite(a + b) || hits.filter((q) => q < 0).length % 2 === 0) continue;
+    const pts = [];
+    for (let i = 0; i <= 24; i++) { const t = -Math.cos((Math.PI * i) / 24), q = (a + b) / 2 + ((b - a) / 2) * t; pts.push(...on3(act.page.frame, k ? [mx, my + q] : [mx + q, my], v * (1 - t * t))); }
+    out.push(path3(pts));
+  }
+  return out.join('');
+}
+let restT = 0;
+/** Domes take a moment to work out, so wait until the size has settled. */
+function buildSoon() { clearTimeout(restT); if (act && F()?.t === 'dome') restT = setTimeout(() => { restT = 0; if (P) build(); }, 220); else build(); }
 const stepFor = () => (snapOn ? 1 : 0.1);
 function dragArrow(e) {
   e.preventDefault();
@@ -352,8 +373,8 @@ function dragArrow(e) {
     if (v === a.v) return;
     const side = Math.sign(a.v);
     a.set(v);
-    if (act && F()?.t === 'draw' && Math.sign(v) !== side) panel();
-    overlay(); if (!bd) build(); 
+    if (act && ['draw', 'dome'].includes(F()?.t) && Math.sign(v) !== side) panel();
+    overlay(); if (!bd) buildSoon();
     sync();
   };
   const up = () => { A.removeEventListener('pointermove', move); A.removeEventListener('pointerup', up); A.removeEventListener('pointercancel', up); if (bd) panel(); else if (act) { commit(); panel(); } };
@@ -1200,6 +1221,7 @@ function moreShelf() {
   const wide = (ic, name, text, f) => h('button', { class: 'wide', html: icon(ic), onclick: () => { shut(); f(); } }, h('span', {}, h('b', {}, name), text));
   const face = sel?.k === 'face' ? sel.ref : null, on = (k, f) => () => (face ? addStep({ ...f, f: face }).then(commit) : setArm(k));
   shelf('more', h('h3', {}, 'More tools'),
+    wide('dome', 'Dome', 'Puff a flat side up, or press it in like a dish.', on('dome', { t: 'dome', h: 5 })),
     wide('hollow', 'Hollow it out', 'Turn a solid shape into a cup or a box.', on('hollow', { t: 'hollow', w: 2 })),
     wide('lid', 'Add a lid', 'Make a lid that fits what you hollowed out.', addLid),
     wide('mirror', 'Mirror', 'Copy everything across a flat side.', on('mirror', { t: 'mirror' })),
@@ -1232,8 +1254,8 @@ function selPanel() {
   const grab = (m) => () => { const { id } = own; edit(id).then(() => { mode = m; panel(); overlay(); }); }, mine = [];
   if (own) mine.push(btn('mv', `Move, turn or size the ${name}`, grab('move'), 'big alt'));
   if (!sel.own?.alone) mine.push(btn('part', cur.pieces > 1 ? 'Move this whole part' : 'Move the whole build', movePart, 'big alt'));
-  if (sel.k === 'part') return [head(own ? (HOLE[own.k] || SOLID[own.k])[0] : 'This part'), ...mine, note('This side is curved. You can add a shape to it, but only draw on flat sides.'), btn('solid', 'Add a shape here', solidShelf, 'big alt')];
-  return [head('This side'), btn('draw', 'Draw on it', () => startDraw(r), 'big'), btn('text', 'Write on it', () => startDraw(r, 'text'), 'big alt'), btn('pull', 'Push or pull it', () => addStep({ t: 'face', f: r, h: 5 }).then(commit), 'big alt'), btn('solid', 'Add a shape here', solidShelf, 'big alt'), btn('hollow', 'Hollow out from here', () => addStep({ t: 'hollow', f: r, w: 2 }).then(commit), 'big alt'), ...mine, note('Or drag the yellow arrow.')];
+  if (sel.k === 'part') return [head(own ? (HOLE[own.k] || SOLID[own.k])[0] : 'This part'), ...mine, note('This side is curved. You can add a shape to it. To draw over it, use a tilted page from More tools.'), btn('solid', 'Add a shape here', solidShelf, 'big alt')];
+  return [head('This side'), btn('draw', 'Draw on it', () => startDraw(r), 'big'), btn('text', 'Write on it', () => startDraw(r, 'text'), 'big alt'), btn('pull', 'Push or pull it', () => addStep({ t: 'face', f: r, h: 5 }).then(commit), 'big alt'), btn('dome', 'Dome it', () => addStep({ t: 'dome', f: r, h: 5 }).then(commit), 'big alt'), btn('solid', 'Add a shape here', solidShelf, 'big alt'), btn('hollow', 'Hollow out from here', () => addStep({ t: 'hollow', f: r, w: 2 }).then(commit), 'big alt'), ...mine, note('Or drag the yellow arrow.')];
 }
 function boardPanel() {
   const set = (k) => (v) => { bd[k] = v; boardFrame(); }, o = { end: () => {} };
@@ -1243,7 +1265,7 @@ function boardPanel() {
 function stepPanel() {
   const f = F();
   if (!f) return null;
-  const live = (fn) => (v) => { fn(v); overlay(); build(); }, pick = (fn) => (v) => { fn(v); commit(); update().then(fitIn); }, r = resultOf(f.id), out = [];
+  const live = (fn) => (v) => { fn(v); overlay(); buildSoon(); }, pick = (fn) => (v) => { fn(v); commit(); update().then(fitIn); }, r = resultOf(f.id), out = [];
   const main = (s) => h('div', { class: 'main' }, s);
   const isCut = f.op === 'cut' || (!f.op && (act.page?.where === 'face' || f.t === 'face') && f.h < 0);
   let name = NAMES[f.t];
@@ -1264,6 +1286,7 @@ function stepPanel() {
     out.push(btn('draw', 'Change the drawing', () => openSketch(at(), 'move'), 'big alt'));
   }
   if (f.t === 'face') out.push(f.thru ? null : main(slider('How far', f.h, -60, 100, 0.5, live((v) => { f.h = v; }))), note('Out makes it bigger. In cuts it away.'));
+  if (f.t === 'dome') out.push(options('', f.h < 0 ? 'in' : 'out', [['out', 'Puff out', 'dome'], ['in', 'Press in', 'dish']], pick((v) => { f.h = Math.abs(f.h || 5) * (v === 'in' ? -1 : 1); })), main(slider(f.h < 0 ? 'How deep' : 'How high', Math.abs(f.h), 0.5, 60, 0.5, live((v) => { f.h = f.h < 0 ? -v : v; }))), note(`It starts right at the edge and curves ${f.h < 0 ? 'down' : 'up'} to the middle.`));
   if (movable(f)) {
     if (!act.page || !act.tool) return [head(f.t === 'part' ? 'Moved part' : (HOLE[f.k] || SOLID[f.k])[0], () => finish()), h('p', { class: 'warn' }, r.err || 'The side this was on is gone.'), btn('trash', 'Delete this step', removeStep, 'big alt no')];
     name = f.t === 'part' ? 'This part' : (HOLE[f.k] || SOLID[f.k])[0];

@@ -35,6 +35,7 @@
 #over .mir{fill:none;stroke:#ff4f70;stroke-width:2.500;stroke-dasharray:9 7}
 #over .guide{fill:none;stroke:#e83fa3;stroke-width:2.500}
 #over .sk{fill:#2450d838;stroke:var(--blue);stroke-width:2;fill-rule:evenodd}
+#over .sk.line{fill:none;stroke-dasharray:5 5}
 #cv{z-index:1}
 #arrow{z-index:2}
 #arrow{display:grid;place-items:center;background:var(--sun);border-color:var(--ink);box-shadow:0 0 0 3px #fff}

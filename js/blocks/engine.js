@@ -2,6 +2,7 @@
 // OpenCascade (exact CAD solids) and hands back plain data to draw. It runs in a worker, see worker.js.
 import { OcctKernel } from '../../vendor/occt/index.js';
 import { BED, HOLES, add, app, cross, dir, dot, frameOf, inv, matrix, mul, patFrame, qAxis, qMul, repeats, same, seat, shiftBy, spots, tall, turnOf, unit, wayOf } from './place.js';
+import { skin } from './dome.js';
 import { expand, islands, moved } from './sketch.js';
 
 let K = null;
@@ -269,7 +270,41 @@ function partOf(st, f) {
   const v = K.makeVertex(...f.at), d = all.map((s) => K.distanceBetween(v, s)), i = d.indexOf(Math.min(...d));
   return { i, me: all[i], rest: all.filter((_, j) => j !== i) };
 }
+/** What fills the space between a flat face and a smooth skin `h` above it, standing on the page. */
+function domed(face, h) {
+  const outer = K.outerWire(face), holes = K.getSubShapes(face, 'wire').filter((w) => !K.isSame(w, outer)), ring = (w) => { const e = K.getSubShapes(w, 'edge').map((q) => K.curveData(q)); return e.every((q) => q.kind === 'circle' && Math.hypot(q.center.x - e[0].center.x, q.center.y - e[0].center.y) < 1e-4 && Math.abs(q.radius - e[0].radius) < 1e-4) ? e[0] : null; };
+  // a round face, or a ring, is exact: an arc spun round its middle
+  const [a, b] = [outer, ...holes].map(ring);
+  if (a && holes.length < 2 && (!holes.length || (b && Math.hypot(a.center.x - b.center.x, a.center.y - b.center.y) < 1e-4))) {
+    const r0 = b ? b.radius : 0, half = (a.radius - r0) / (b ? 2 : 1), mid = b ? r0 + half : 0, k = Math.min(h, half), at = (x, z) => V([a.center.x + x, a.center.y, z]);
+    const line = (p, q) => K.makeLineEdge(p, q), rho = (half * half + k * k) / (2 * k), t = Math.asin(Math.min(1, half / rho)) / 2, m = at(mid + rho * Math.sin(t), k - rho * (1 - Math.cos(t))), l = b && at(mid - rho * Math.sin(t), k - rho * (1 - Math.cos(t)));
+    const edges = b ? [line(at(r0, 0), at(a.radius, 0)), K.makeArcEdge(at(a.radius, 0), at(mid, k), at(r0, 0))] : [line(at(0, 0), at(half, 0)), K.makeArcEdge(at(half, 0), m, at(0, k)), line(at(0, k), at(0, 0))];
+    const s = K.revolve(K.makeFace(K.makeWire(edges)), { point: at(0, 0), direction: V([0, 0, 1]) }, Math.PI * 2);
+    return h > k + 1e-6 ? stretch(s, 1, 1, h / k) : s;
+  }
+  // turn it so its longest straight side runs along the grid
+  let long = 0, deg = 0;
+  const loops = [outer, ...holes].map((w) => chain(flat(w, 0.01)));
+  for (const l of loops) for (let i = 1; i < l.length; i++) { const x = l[i][0] - l[i - 1][0], y = l[i][1] - l[i - 1][1], d = Math.hypot(x, y); if (d > long) { long = d; deg = Math.atan2(y, x); } }
+  const c = Math.cos(-deg), n = Math.sin(-deg), top = skin(loops.map((l) => l.map(([x, y]) => [x * c - y * n, x * n + y * c])), h);
+  if (!top) throw new Oops('This side is too thin and winding to dome. Try rounding its edges.');
+  const axis = { point: V([0, 0, 0]), direction: V([0, 0, 1]) }, sheet = K.rotate(K.nurbsSurface(top.data), axis, deg);
+  const parts = solidsOf(K.split(K.extrude(face, 0, 0, h * 1.3 + 2), [sheet])).filter((s) => { const b = K.getBoundingBox(s); return b.zmin < 1e-3 && b.zmax < h * 1.3 + 1.9; });
+  if (parts.length !== 1) throw new Oops("This side couldn't be domed.");
+  return parts[0];
+}
 const STEPS = {
+  dome(st, f) {
+    if (Math.abs(f.h) < 0.05) return null;
+    const g = findFace(st, f.f), page = frameOf(g.n, g.d), s = domed(K.transform(g.face, inv(matrix(page))), Math.abs(f.h));
+    const up = f.h > 0 && place(s, page);
+    // nothing else in the way: the two only share this one side, and joining them is much quicker when that is known
+    if (up && K.distanceBetween(K.translate(K.extrude(g.face, ...g.n.map((v) => v * f.h)), ...g.n.map((v) => v * 0.02)), st.shape) > 0.01) {
+      const shape = tidy(K.booleanOp('fuse', [st.shape], [up], { glue: 2 }).result);
+      if (shape && K.isValid(shape) && solidsOf(shape).length === solidsOf(st.shape).length) return { tool: up, shape };
+    }
+    return { tool: up || place(f.h < 0 ? K.mirror(s, V([0, 0, 0]), V([0, 0, 1])) : s, page), cut: f.h < 0 };
+  },
   draw(st, f) {
     const page = pageFor(st, f.on), extra = extraFor(page, f.paths);
     if (f.how === 'spin') {
@@ -324,10 +359,11 @@ const STEPS = {
       if (!pick.length) return s;
       any += pick.length;
       const make = (r) => { const l = pick.map((i) => es[i]); return f.bevel ? K.chamfer(s, l, r) : K.fillet(s, l, r); };
-      let [t, r] = largest(f.r, make);
+      const fit = () => { const [t, r] = largest(f.r, make); return r < Math.min(0.1, f.r) ? [null, 0] : [t, r]; }; // rounder than nothing, or it doesn't count
+      let [t, r] = fit();
       if (!t && f.e === 'all') { // leave out the edges that can't be rounded, keep the rest
         pick = pick.filter((i) => { const m = K.checkpoint(); try { K.fillet(s, [es[i]], 0.3); return true; } catch { return false; } finally { K.releaseSince(m); } });
-        if (pick.length) [t, r] = largest(f.r, make);
+        if (pick.length) [t, r] = fit();
       }
       if (!t) throw new Oops("That corner is too tricky to round. Try fewer edges, or round it before adding the next piece.");
       used = Math.min(used, r);
@@ -549,7 +585,7 @@ export const api = {
           const face = findFace(st, ref), q = mover(face.p, [ref.k]);
           if (!q) return g;
           const p = app(q.M, face.p), n = unit(dir(q.M, face.n)), to = { ...ref, p, n };
-          const tool = ['draw', 'solid', 'face'].includes(g.t) && STEPS[g.t](st, g)?.tool;
+          const tool = ['draw', 'solid', 'face', 'dome'].includes(g.t) && STEPS[g.t](st, g)?.tool;
           if (tool) movers.push({ id: g.id, shape: tool, M: q.M });
           if (key === 'f') return { ...g, f: to };
           return { ...onNewPage(g, mul(inv(matrix(frameOf(n, dot(n, p)))), mul(q.M, matrix(frameOf(face.n, face.d))))), on: to };
