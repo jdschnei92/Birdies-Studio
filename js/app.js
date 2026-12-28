@@ -133,7 +133,8 @@ function home() {
   if (P) { endDots(); remember(true); }
   P = null; sel = []; guides = [];
   $('studio').hidden = true; $('home').hidden = false;
-  $('modes').replaceChildren(...Object.entries(MODES).map(([k, m]) => h('button', { style: `--c:${m.color}`, onclick: () => open(k) }, h('img', { src: `img/${k}.webp`, alt: '' }), m.name)));
+  $('modes').replaceChildren(...Object.entries(MODES).map(([k, m]) => h('button', { style: `--c:${m.color}`, onclick: () => open(k) }, h('img', { src: `img/${k}.webp`, alt: '' }), m.name)),
+    h('button', { style: '--c:#cdb7ff', onclick: () => { location.href = 'blocks.html'; } }, h('img', { src: 'img/blocks.webp', alt: '' }), 'Building Blocks'));
   const all = store.get('all', []);
   photos.tidy();
   $('mineBox').hidden = !all.length;

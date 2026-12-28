@@ -1,6 +1,6 @@
 # Birdie's design studio
 
-A drawing and 3D design studio for making rings, pendants, earrings, keychains and cookie cutters to 3D print.
+A drawing and 3D design studio for making rings, pendants, earrings, keychains, cookie cutters and anything built from solid blocks to 3D print.
 It runs entirely in the web browser: no account, no server. Designs and photos stay on the device they were made on.
 
 ## Changing it
@@ -14,9 +14,9 @@ To run it on a computer: `python3 -m http.server` in this folder, then open http
 - `js/build.js`, `js/kernel.js`, `js/cutter.js` 2D into 3D, and cookie cutters
 - `js/view.js` the 3D view, `js/tryon.js` trying a ring on a photo of a hand
 
-### Building Blocks (trial)
+### Building Blocks
 
-`blocks.html` is a separate trial page for making solid things: draw on a flat side, push or pull it, draw on that, round the edges.
+`blocks.html` is its own page, opened from the home screen, so its large CAD engine only loads when it is wanted. It is for making solid things: draw on a flat side, push or pull it, draw on that, round the edges.
 
 - `js/blocks/app.js` the screens, `sketch.js` lines and arcs on a page, `scene.js` the 3D view
 - `js/blocks/place.js` where a shape sits, tilts and repeats; `handles.js` the Move, Turn and Size handles on the model

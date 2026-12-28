@@ -66,13 +66,20 @@ let P = null, act = null, sel = null, arm = '', sk = null, bd = null, hist = [],
 let mode = 'move', gz = null, placing = null, together = true, word = { font: 'round' }; // handles shown, the drag going on, the shape waiting for its spot, patterns move as one, the letters last used
 let results = [], cur = null; // what the modeller said about each step, and the model on screen
 let saveT = 0;
+/** Builds share this browser's small store with her other designs, so old step pictures go first when it gets full. */
+function keepAll(all) {
+  const bare = (from) => all.map((d, i) => (i < from ? d : { ...d, th: {} }));
+  for (const from of [12, 5, 2, 1, 0]) { const l = bare(from); if (JSON.stringify(l).length < 1.6e6 && store.set('all', l)) return true; }
+  const plain = bare(0).map((d, i) => (i ? { ...d, thumb: '' } : d));
+  return store.set('all', plain) || store.set('all', plain.slice(0, 8));
+}
 function save(now) {
   clearTimeout(saveT);
   const go = () => {
     if (!P) return;
     const all = store.get('all', []).filter((d) => d.id !== P.id);
     if (P.feats.length) all.unshift({ ...P, t: Date.now() });
-    if (!store.set('all', all.slice(0, 30)) && !store.set('all', all.slice(0, 8).map((d) => ({ ...d, th: {} }))) && !save.told) { save.told = true; toast("This browser can't keep builds. Save the print file before you leave."); }
+    if (!keepAll(all) && !save.told) { save.told = true; toast("This browser can't keep builds. Save the print file before you leave."); }
   };
   if (now) go(); else saveT = setTimeout(go, 500);
 }
@@ -1397,6 +1404,9 @@ function home() {
   $('starts').replaceChildren(h('button', { class: 'new', onclick: () => open() }, h('i', { html: icon('plus') }), 'Start from nothing', h('small', {}, 'An empty table and four big buttons')),
     ...STARTERS.map((s) => h('button', { style: `--c:${s.card}`, onclick: () => open({ ...structuredClone(s.doc), id: uid(), th: {} }, s.tip) }, h('img', { src: `img/start-${s.k}.webp`, alt: '' }), s.name, h('small', {}, s.text))));
   const all = store.get('all', []);
+  const last = all[0];
+  $('keep').hidden = !last;
+  if (last) { $('keep').replaceChildren(h('img', { src: last.thumb || 'img/blocks.webp', alt: '' }), h('span', {}, 'Keep building', h('small', {}, last.name || 'My build'))); $('keep').onclick = () => open(last); }
   $('mineBox').hidden = !all.length;
   $('mine').replaceChildren(...all.map((d) => h('div', { class: 'card' }, h('button', { onclick: () => open(d) }, h('img', { src: d.thumb || 'data:image/gif;base64,R0lGODlhAQABAAAAACw=', alt: '' }), h('span', {}, d.name || 'My build')),
     h('button', { class: 'x', html: icon('trash'), 'aria-label': `Delete ${d.name || 'My build'}`, onclick: () => { const close = sheet(h('h2', {}, `Delete ${d.name || 'My build'}?`), note("You can't get it back."), h('div', { class: 'row' }, btn('', 'Keep it', () => close(), 'big alt'), btn('', 'Delete', () => { store.set('all', store.get('all', []).filter((q) => q.id !== d.id)); close(); home(); }, 'big'))); } }))));
@@ -1438,7 +1448,7 @@ function wire() {
   cv.addEventListener('pointercancel', (e) => { fingers.delete(e.pointerId); if (!fingers.size) pinch = null; if (sk) { if (sk.drag?.was && sk.drag.go) setPaths(sk.drag.was); sk.drag = null; sk.ink = null; drawPage(); } });
   cv.addEventListener('wheel', pageWheel, { passive: false }); cv.addEventListener('contextmenu', (e) => e.preventDefault());
 }
-$('bHome').innerHTML = icon('home'); $('bUndo').innerHTML = icon('undo'); $('bRedo').innerHTML = icon('redo');
+$('bHome').innerHTML = icon('home'); $('bBack').innerHTML = icon('home') + 'All projects'; $('bBack').hidden = !!window.claude; // the private trial page has no other projects $('bUndo').innerHTML = icon('undo'); $('bRedo').innerHTML = icon('redo');
 $('bPrint').innerHTML = icon('save') + 'Print';
 $('bHome').onclick = async () => { if (act && !sk) await finish(); home(); };
 $('bUndo').onclick = () => go(-1); $('bRedo').onclick = () => go(1); $('bPrint').onclick = printSheet;

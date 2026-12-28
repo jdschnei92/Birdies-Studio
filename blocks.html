@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <title>Building Blocks</title>
-<meta name="claude:search" content="Building Blocks, a kid-friendly 3D modelling studio for making things to 3D print. You draw on a flat side, push or pull it into a solid, draw again on the new side, and round the edges you tap. Bright blue and yellow with four big buttons, like a simple Shapr3D or Tinkercad for children.">
+<meta name="description" content="Build solid things to 3D print: draw on a flat side, push or pull it, round the edges.">
+<link rel="icon" type="image/webp" href="img/blocks.webp">
 <meta name="robots" content="noindex">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -15,7 +16,8 @@
 <body>
 <section id="home">
   <div class="wrap">
-    <h1>What will you build?</h1>
+    <div id="homeTop"><h1>What will you build?</h1><a id="bBack" href="./">All projects</a></div>
+    <button id="keep" hidden></button>
     <div id="starts"></div>
     <div id="mineBox" hidden><h2>My builds</h2><div id="mine"></div></div>
   </div>

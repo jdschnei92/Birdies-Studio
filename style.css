@@ -14,9 +14,8 @@ h1,h2,h3{font-family:var(--head);font-weight:600;margin:0;line-height:1.05}
 .wrap{max-width:1180px;margin:0 auto;padding:clamp(22px,5vh,56px) 20px 40px}
 #home h1{font-size:clamp(32px,5.4vw,52px);margin-bottom:clamp(16px,3vh,32px);text-wrap:balance}
 #homeTop{display:flex;align-items:start;justify-content:space-between;gap:12px}
-#modes{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:16px}
-#modes button{grid-column:span 2;background:var(--c);color:var(--ink);border-radius:28px;padding:10px 14px 18px;text-align:center;font:600 24px/1.1 var(--head);transition:transform .15s}
-#modes button:nth-child(n+4){grid-column:span 3}
+#modes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+#modes button{background:var(--c);color:var(--ink);border-radius:28px;padding:10px 14px 18px;text-align:center;font:600 24px/1.1 var(--head);transition:transform .15s}
 #modes button:hover{transform:translateY(-4px)}
 #modes img{display:block;width:100%;height:clamp(130px,25vh,220px);object-fit:contain;pointer-events:none}
 #mineBox{margin-top:36px}#mineBox h2{font-size:26px;margin-bottom:14px}
@@ -130,7 +129,7 @@ details summary{font:600 17px var(--head);cursor:pointer;min-height:40px}
 #toast.on{transform:translate(-50%,0)}
 
 @media(max-width:760px),(max-height:520px) and (max-width:960px){
-  #modes{grid-template-columns:1fr 1fr;gap:12px}#modes button,#modes button:nth-child(n+4){grid-column:auto;font-size:20px;border-radius:22px;padding:8px 8px 14px}#modes button:last-child{grid-column:1/-1}
+  #modes{grid-template-columns:1fr 1fr;gap:12px}#modes button{font-size:20px;border-radius:22px;padding:8px 8px 14px}
   #modes img{height:120px}
   header{flex-wrap:wrap;padding:4px 6px;gap:2px}
   #name{flex:1 1 60px;font-size:17px;padding:8px 6px}
