@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Building Blocks</title>
+<meta name="description" content="Build solid things to 3D print: draw on a flat side, push or pull it, round the edges.">
+<link rel="icon" type="image/webp" href="img/blocks.webp">
+<meta name="robots" content="noindex">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600&family=Nunito:wght@600;700;800&display=swap">
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="blocks.css">
+<script type="importmap">{"imports":{"three":"./vendor/three.module.min.js"}}</script>
+</head>
+<body>
+<section id="home">
+  <div class="wrap">
+    <div id="homeTop"><h1>What will you build?</h1><a id="bBack" href="./">All projects</a></div>
+    <button id="keep" hidden></button>
+    <div id="starts"></div>
+    <div id="mineBox" hidden><h2>My builds</h2><div id="mine"></div></div>
+  </div>
+</section>
+
+<section id="studio" data-step="draw" hidden>
+  <header>
+    <button id="bHome" class="ic" aria-label="Back to the start"></button>
+    <input id="name" aria-label="Name of this build" maxlength="40" autocomplete="off" spellcheck="false">
+    <button id="bUndo" class="ic" aria-label="Undo"></button>
+    <button id="bRedo" class="ic" aria-label="Redo"></button>
+    <button id="bPrint"></button>
+  </header>
+  <div id="work">
+    <div id="tools" role="toolbar" aria-label="Tools"></div>
+    <main id="stage">
+      <div id="three"></div>
+      <svg id="over" aria-hidden="true"></svg>
+      <svg id="cv" hidden aria-label="Drawing page"></svg>
+      <button id="arrow" class="hh" hidden aria-label="Drag to push or pull"></button>
+      <label id="size" hidden><input id="sizeV" type="number" inputmode="decimal" step="0.5" aria-label="Size in millimetres">mm</label>
+      <div id="hint" role="status"></div>
+      <div id="shelf" hidden></div>
+      <div id="zoom"></div>
+      <div id="dims"></div>
+      <div id="busy" hidden></div>
+    </main>
+    <aside id="panel" aria-label="Settings" hidden></aside>
+    <div id="story" aria-label="Steps so far"></div>
+  </div>
+</section>
+
+<div id="sheet" hidden role="dialog" aria-modal="true"></div>
+<div id="toast" role="status"></div>
+<script type="module" src="js/blocks/app.js"></script>
+</body>
+</html>
