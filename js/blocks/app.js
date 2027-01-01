@@ -5,6 +5,7 @@ import { Scene } from './scene.js';
 import { icon } from './icons.js';
 import * as S from './sketch.js';
 import { STARTERS } from './starters.js';
+import { TEXTURES } from './texlist.js';
 import { AX, backArrow, gizmo, patternMarks } from './handles.js';
 import { BED as BEDF, HOLES, add, app as thru3, cross, dir, dot, frameOf, matrix, mul, patFrame, qAxis, qMul, repeats, seat, tall, turnOf, twistOf, unit, wayOf } from './place.js';
 import { FONTS, PICS, cleanText, loadFonts, textLoops } from '../text.js';
@@ -31,13 +32,13 @@ function h(tag, props = {}, ...kids) {
 const btn = (ic, label, f, cls = '', o = {}) => h('button', { class: cls, onclick: f, html: ic ? icon(ic) : '', ...o }, label ? h('span', {}, label) : null);
 let nid = 0;
 /** A slider with a number she can type. `set` runs while it moves; `end` once it stops. */
-function slider(label, val, min, max, st, set, { unit = 'mm', end = commit } = {}) {
+function slider(label, val, min, max, st, set, { unit = 'mm', end = commit, most = max * 3 } = {}) {
   const id = 's' + ++nid, r = h('input', { type: 'range', id, min, max, step: st, value: val }), n = h('input', { type: 'number', inputmode: 'decimal', min, step: st, value: fmt(val), 'aria-label': `${label}, typed` });
   const paint = () => r.style.setProperty('--v', clamp((r.value - min) / (max - min), 0, 1) * 100 + '%');
   paint();
   r.addEventListener('input', () => { n.value = fmt(r.value); paint(); set(+r.value); });
   r.addEventListener('change', () => end());
-  n.addEventListener('change', () => { const v = min >= 0 ? Math.abs(+n.value) : +n.value; if (!Number.isFinite(v) || n.value === '') { n.value = fmt(r.value); return; } const q = clamp(v, min, max * 3); n.value = fmt(q); r.value = q; paint(); set(q); end(); });
+  n.addEventListener('change', () => { const v = min >= 0 ? Math.abs(+n.value) : +n.value; if (!Number.isFinite(v) || n.value === '') { n.value = fmt(r.value); return; } const q = clamp(v, min, most); n.value = fmt(q); r.value = q; paint(); set(q); end(); });
   return h('div', { class: 'f' }, h('div', { class: 'n' }, h('label', { for: id }, h('b', {}, label)), h('span', {}, n, unit)), r);
 }
 const options = (label, val, list, set, n = list.length) => h('div', { class: 'f' }, label && h('b', {}, label), h('div', { class: 'opts', style: `--n:${n}`, role: 'group', 'aria-label': label || 'Choose' },
@@ -63,6 +64,7 @@ const store = {
 };
 /** P is the build being worked on: { id, name, color, feats: [steps], th: { step id: picture }, thumb }. */
 let P = null, act = null, sel = null, arm = '', sk = null, bd = null, hist = [], hi = -1, S3 = null, moreOpen = false, snapOn = store.get('snap', true), prop = '';
+let tex = { k: 'brick', d: 0.6, size: 1 }; // the texture last used, offered first on the next side
 let mode = 'move', gz = null, placing = null, together = true, word = { font: 'round' }; // handles shown, the drag going on, the shape waiting for its spot, patterns move as one, the letters last used
 let results = [], cur = null; // what the modeller said about each step, and the model on screen
 let saveT = 0;
@@ -137,7 +139,7 @@ function build() {
   building = (async () => {
     do {
       again = false;
-      const p = P, feats = act ? P.feats.slice(0, at() + 1) : P.feats;
+      const p = P, feats = act && F()?.t !== 'texture' ? P.feats.slice(0, at() + 1) : P.feats;
       busy(true);
       try {
         const r = await engine.call('build', sk ? feats.slice(0, -1) : feats);
@@ -156,8 +158,8 @@ const resultOf = (id) => results.find((r) => r.id === id) || {};
 function update() { panel(); tools(); story(); lights(); return build(); }
 
 // ---------- steps ----------
-const NAMES = { draw: 'Drawing', face: 'Push or pull', dome: 'Dome', solid: 'Shape', part: 'Moved part', round: 'Round', hollow: 'Hollow', lid: 'Lid', mirror: 'Mirror' };
-const ICONS = { draw: 'draw', face: 'pull', dome: 'dome', solid: 'solid', part: 'part', round: 'roundE', hollow: 'hollow', lid: 'lid', mirror: 'mirror' };
+const NAMES = { draw: 'Drawing', face: 'Push or pull', dome: 'Dome', solid: 'Shape', part: 'Moved part', round: 'Round', hollow: 'Hollow', lid: 'Lid', mirror: 'Mirror', texture: 'Texture' };
+const ICONS = { draw: 'draw', face: 'pull', dome: 'dome', solid: 'solid', part: 'part', round: 'roundE', hollow: 'hollow', lid: 'lid', mirror: 'mirror', texture: 'texture' };
 /** Gather what the handles need for the step being changed: its page and the model before it. */
 async function prepare() {
   const f = F(), id = act?.id;
@@ -187,7 +189,7 @@ async function finish(quiet) {
   await settled;
   if (!act) return;
   const f = F(), id = act.id;
-  if (f && ((f.t === 'draw' && !f.paths.length) || (f.t === 'face' && !f.h && !f.thru) || (f.t === 'dome' && !f.h) || (f.t === 'part' && !f.u && !f.v && !f.z && !S.hasPat(f) && Math.abs(turnOf(f)[3]) > 0.99999))) P.feats = P.feats.filter((q) => q !== f);
+  if (f && ((f.t === 'draw' && !f.paths.length) || (f.t === 'face' && !f.h && !f.thru) || (f.t === 'dome' && !f.h) || (f.t === 'texture' && Math.abs(f.d) < 0.05) || (f.t === 'part' && !f.u && !f.v && !f.z && !S.hasPat(f) && Math.abs(turnOf(f)[3]) > 0.99999))) P.feats = P.feats.filter((q) => q !== f);
   if (restT) { clearTimeout(restT); restT = 0; build(); }
   if (building) await building;
   if (act?.id !== id) return;
@@ -236,12 +238,19 @@ async function removeStep() {
 const refFace = (i, p, m = cur) => { const f = m.faces[i]; return { p, n: f.plane.n, ...(f.k && { k: f.k }) }; };
 const refEdge = (m, i) => { const e = m.edges[i]; return { p: e.p, k: e.k }; };
 const HINTS = {
+  texture: 'Tap any side to put a texture on it',
   draw: 'Tap a flat side to draw on it, or tap the table', pull: 'Tap a flat side to push or pull it', dome: 'Tap the flat side to puff up or press in', round: 'Tap an edge to round it', hollow: 'Tap the side that should be open', mirror: 'Tap the flat side to mirror across', place: 'Tap where it should go', board: 'Tap a flat side, or the table, to stand the page on',
 };
 async function setArm(k) {
   if (act) await finish(true);
   dropPlacing();
   sel = null; arm = arm === k ? '' : k; panel(); tools(); lights(); notes();
+}
+/** Put a texture on the side that was tapped, or open the one it has. `m` is the model the side was tapped on. */
+function textureOn(i, p, m = cur) {
+  const f = m.faces[i];
+  if (f.tex && P.feats.some((q) => q.id === f.tex)) return edit(f.tex);
+  return addStep({ t: 'texture', f: f.plane ? refFace(i, p, m) : { p, c: f.c }, ...tex }).then(commit);
 }
 async function tap(e) {
   const reach = touchy(e) ? 20 : 11;
@@ -255,6 +264,13 @@ async function tap(e) {
       commit(); return update();
     }
   }
+  if (act && F()?.t === 'texture') { // one side after another: each tap goes on to that side, a tap beside the build ends it
+    const q = S3.face(e);
+    if (!q) return finish();
+    if (cur.faces[q.i].tex === act.id) return;
+    await finish(true);
+    return textureOn(q.i, q.p);
+  }
   if (act) await finish(true);
   const face = S3.face(e), flat = face && cur.faces[face.i].plane;
   if (arm === 'round') {
@@ -262,6 +278,7 @@ async function tap(e) {
     if (i < 0) { toast('Tap right on an edge, where two sides meet.'); return update(); }
     return addStep({ t: 'round', e: [refEdge(cur, i)], r: 3 }).then(commit);
   }
+  if (arm === 'texture') { if (face) return textureOn(face.i, face.p); toast(cur ? 'Tap a side of your build.' : 'Make something first.'); return update(); }
   if (arm) {
     if (face && !flat) { toast('That side is curved. Pick a flat one.'); return update(); }
     const on = face ? refFace(face.i, face.p) : 'bed', q = face ? null : S3.onPage(e, BEDF);
@@ -1261,8 +1278,9 @@ function selPanel() {
   const grab = (m) => () => { const { id } = own; edit(id).then(() => { mode = m; panel(); overlay(); }); }, mine = [];
   if (own) mine.push(btn('mv', `Move, turn or size the ${name}`, grab('move'), 'big alt'));
   if (!sel.own?.alone) mine.push(btn('part', cur.pieces > 1 ? 'Move this whole part' : 'Move the whole build', movePart, 'big alt'));
-  if (sel.k === 'part') return [head(own ? (HOLE[own.k] || SOLID[own.k])[0] : 'This part'), ...mine, note('This side is curved. You can add a shape to it. To draw over it, use a tilted page from More tools.'), btn('solid', 'Add a shape here', solidShelf, 'big alt')];
-  return [head('This side'), btn('draw', 'Draw on it', () => startDraw(r), 'big'), btn('text', 'Write on it', () => startDraw(r, 'text'), 'big alt'), btn('pull', 'Push or pull it', () => addStep({ t: 'face', f: r, h: 5 }).then(commit), 'big alt'), btn('dome', 'Dome it', () => addStep({ t: 'dome', f: r, h: 5 }).then(commit), 'big alt'), btn('solid', 'Add a shape here', solidShelf, 'big alt'), btn('hollow', 'Hollow out from here', () => addStep({ t: 'hollow', f: r, w: 2 }).then(commit), 'big alt'), ...mine, note('Or drag the yellow arrow.')];
+  const has = cur.faces[sel.i]?.tex, skin = btn('texture', has ? 'Change the texture' : 'Add a texture', () => textureOn(sel.i, sel.p), 'big alt');
+  if (sel.k === 'part') return [head(own ? (HOLE[own.k] || SOLID[own.k])[0] : 'This part'), ...mine, note('This side is curved. You can add a shape to it. To draw over it, use a tilted page from More tools.'), skin, btn('solid', 'Add a shape here', solidShelf, 'big alt')];
+  return [head('This side'), btn('draw', 'Draw on it', () => startDraw(r), 'big'), btn('text', 'Write on it', () => startDraw(r, 'text'), 'big alt'), btn('pull', 'Push or pull it', () => addStep({ t: 'face', f: r, h: 5 }).then(commit), 'big alt'), btn('dome', 'Dome it', () => addStep({ t: 'dome', f: r, h: 5 }).then(commit), 'big alt'), skin, btn('solid', 'Add a shape here', solidShelf, 'big alt'), btn('hollow', 'Hollow out from here', () => addStep({ t: 'hollow', f: r, w: 2 }).then(commit), 'big alt'), ...mine, note('Or drag the yellow arrow.')];
 }
 function boardPanel() {
   const set = (k) => (v) => { bd[k] = v; boardFrame(); }, o = { end: () => {} };
@@ -1301,10 +1319,18 @@ function stepPanel() {
   }
   if (f.t === 'round') out.push(slider('How round', f.r, 0.5, 30, 0.5, live((v) => { f.r = v; })), options('', f.bevel ? 'b' : 'r', [['r', 'Round', 'roundE'], ['b', 'Flat slice', 'bevel']], pick((v) => { f.bevel = v === 'b'; })),
     f.e === 'all' ? h('button', { class: 'sw' + (f.keep ? ' on' : ''), role: 'switch', 'aria-checked': String(!!f.keep), onclick: () => { f.keep = !f.keep; commit(); update(); } }, 'Keep the bottom flat', h('i')) : note('Tap more edges to add them. Tap one again to leave it out.'));
+  if (f.t === 'texture') {
+    const keep = () => { tex = { k: f.k, d: Math.abs(f.d) < 0.05 ? 0.6 : f.d, size: f.size || 1 }; };
+    const deep = slider('Depth', f.d, -1, 1, 0.1, live((v) => { f.d = clamp(v, -1, 1); keep(); mid(); }), { most: 1 }), bar = deep.querySelector('input[type=range]'), mid = () => { const a = ((clamp(f.d, -1, 1) + 1) / 2) * 100; bar.style.setProperty('--a', Math.min(50, a) + '%'); bar.style.setProperty('--b', Math.max(50, a) + '%'); };
+    bar.classList.add('mid'); mid();
+    deep.append(h('div', { class: 'ends' }, h('span', {}, 'Pressed in'), h('span', {}, 'Raised')));
+    out.push(deep, h('div', { class: 'tex', role: 'group', 'aria-label': 'Texture' }, Object.entries(TEXTURES).map(([k, n]) => h('button', { class: k === f.k ? 'on' : '', 'aria-pressed': String(k === f.k), onclick: () => { f.k = k; if (Math.abs(f.d) < 0.05) f.d = 0.6; keep(); commit(); update(); } }, h('img', { src: `img/tex-${k}.webp`, alt: '' }), h('span', {}, n)))),
+      options('Size', f.size || 1, [[0.7, 'Small'], [1, 'Medium'], [1.5, 'Large']], pick((v) => { f.size = v; keep(); })), f.f.n && btn('turn', 'Turn it', () => { f.turn = ((f.turn || 0) + 45) % 180; commit(); update(); }, 'big alt'), note('Tap another side to put it there too.'));
+  }
   if (f.t === 'hollow') out.push(slider('Wall thickness', f.w, 0.8, 10, 0.2, live((v) => { f.w = v; })));
   if (f.t === 'lid') out.push(slider('Lid thickness', f.h, 1, 12, 0.5, live((v) => { f.h = v; })), slider('Rim that goes inside', f.lip, 1, 20, 0.5, live((v) => { f.lip = v; })), slider('Wiggle room', f.gap, 0, 1, 0.05, live((v) => { f.gap = v; })), options('Lay it down', f.up ? 'u' : 'd', [['d', 'Inside up'], ['u', 'Top up']], pick((v) => { f.up = v === 'u' || undefined; })), note(f.up ? 'Good for drawing on the top. Turn supports on in Bambu Studio to print it this way.' : 'Prints best this way. More wiggle room makes a looser lid.'));
   if (f.t === 'mirror') out.push(note('Everything so far is copied across that side.'));
-  return [head(name, () => finish()), h('p', { id: 'say', class: 'warn', hidden: !r.err }, r.err || ''), ...out, btn('trash', act.fresh ? 'Take it away' : 'Delete this step', removeStep, 'big alt no')];
+  return [head(name, () => finish()), h('p', { id: 'say', class: 'warn', hidden: !r.err }, r.err || ''), ...out, btn('trash', f.t === 'texture' ? 'Take the texture off' : act.fresh ? 'Take it away' : 'Delete this step', removeStep, 'big alt no')];
 }
 /** Messages from the modeller, and what to do next. */
 function notes() {
@@ -1315,6 +1341,7 @@ function notes() {
   else if (bd) t = 'Tilt the page, then draw on it';
   else if (placing) t = placing.move ? 'Tap the new spot' : HOLES.has(placing.k) ? 'Tap your build where the hole should go' : cur ? 'Tap your build or the table where it should go' : HINTS.place;
   else if (f && r?.joins) t = 'It touches another part, so they are joined. Slide it away to keep them apart.';
+  else if (f?.t === 'texture') t = r?.used !== undefined && f.d < 0 && r.used < -f.d - 0.01 ? (r.used < 0.1 ? 'The wall is too thin here to press it in. Try raising it.' : `The wall is thin, so it goes in ${fmt(r.used)} mm here`) : '';
   else if (f && r?.used && r.used < (f.r ?? f.w) - 0.001) t = `${f.t === 'round' ? 'As round' : 'As thick'} as it can go here: ${fmt(r.used)} mm`;
   else if (arm) t = HINTS[arm];
   else if (P && !P.feats.length) t = 'Tap Draw to start, or add a ready-made shape';
@@ -1358,6 +1385,7 @@ function tools() {
       one('pull', 'pull', 'Push / Pull', go(() => (sel?.k === 'face' ? addStep({ t: 'face', f: sel.ref, h: 5 }).then(commit) : setArm('pull'))), arm === 'pull' || f?.t === 'face'),
       one('round', 'roundE', 'Round', go(() => (sel?.k === 'edge' ? addStep({ t: 'round', e: [sel.ref], r: 3 }).then(commit) : setArm('round'))), arm === 'round' || f?.t === 'round'),
       one('solid', 'solid', 'Add a shape', async () => { closeBoard(); dropPlacing(); if (act) { await finish(true); update(); } arm = ''; panel(); notes(); solidShelf(); }, open === 'solid' || !!placing || f?.t === 'solid'),
+      one('texture', 'texture', 'Textures', go(() => (sel?.p && cur ? textureOn(sel.i, sel.p) : setArm('texture'))), arm === 'texture' || f?.t === 'texture'),
       one('more', 'more', 'More tools', async () => { closeBoard(); dropPlacing(); if (act) { await finish(true); update(); } arm = ''; panel(); notes(); moreShelf(); }, open === 'more'));
   }
   $('zoom').replaceChildren(h('button', { id: 'bSnap', class: snapOn ? 'on' : '', role: 'switch', 'aria-checked': String(snapOn), html: icon('magnet'), onclick: () => { snapOn = !snapOn; store.set('snap', snapOn); tools(); } }, 'Snap'), btn('home', '', () => (sk ? (S3.view = fitView(), S3.look2D()) : S3.home()), 'ic', { 'aria-label': 'Back to the usual view', id: 'bView' }));
@@ -1369,7 +1397,7 @@ function story() {
   el.replaceChildren(...P.feats.map((f, i) => { const r = resultOf(f.id), th = P.th?.[f.id]; return h('button', { class: (act?.id === f.id ? 'on' : '') + (r.err ? ' bad' : ''), 'aria-label': `Step ${i + 1}: ${NAMES[f.t]}${r.err ? ', needs fixing' : ''}`, title: NAMES[f.t], onclick: () => edit(f.id), html: th ? '' : icon(f.t === 'solid' ? (f.k === 'round' ? 'holeR' : f.k) : ICONS[f.t]) }, th && h('img', { src: th, alt: '' })); }));
   if (act?.fresh) el.scrollLeft = el.scrollWidth;
 }
-function size() { const b = cur?.box; $('dims').textContent = b ? `${[b[3] - b[0], b[4] - b[1], b[5] - b[2]].map((v) => fmt(v)).join(' × ')} mm` : ''; }
+function size() { const b = cur?.full || cur?.box; $('dims').textContent = b ? `${[b[3] - b[0], b[4] - b[1], b[5] - b[2]].map((v) => fmt(v)).join(' × ')} mm` : ''; }
 function heads() { $('bUndo').disabled = hi <= 0 && !sk?.pen.length; $('bRedo').disabled = hi >= hist.length - 1; }
 
 // ---------- saving for the printer ----------
@@ -1378,7 +1406,7 @@ async function printSheet() {
   if (sk) return;
   if (act) await finish();
   if (!cur) return toast('Make something first.');
-  const b = cur.box, close = sheet(h('h2', {}, 'Ready to print'), h('img', { src: S3.shot(420, true), alt: '', style: 'width:100%;max-height:36vh;object-fit:contain' }), note(`${[b[3] - b[0], b[4] - b[1], b[5] - b[2]].map(fmt).join(' × ')} mm. Open the file in Bambu Studio to print it.`),
+  const b = cur.full || cur.box, close = sheet(h('h2', {}, 'Ready to print'), h('img', { src: S3.shot(420, true), alt: '', style: 'width:100%;max-height:36vh;object-fit:contain' }), note(`${[b[3] - b[0], b[4] - b[1], b[5] - b[2]].map(fmt).join(' × ')} mm. Open the file in Bambu Studio to print it.`),
     h('div', { class: 'f' }, h('b', {}, 'Color on screen'), h('div', { style: 'display:flex;gap:6px;flex-wrap:wrap' }, COLORS.map((c) => h('button', { 'aria-label': 'Color', style: `width:44px;height:44px;border-radius:50%;background:${c};border:4px solid ${c === P.color ? '#14213d' : '#dde1ee'}`, onclick: () => { P.color = c; S3.color(c); commit(); picture(); close(); printSheet(); } })))),
     btn('save', 'Save print file', () => saveFile(), 'big'), btn('', 'Keep building', () => close(), 'big alt'));
 }

@@ -21,6 +21,7 @@ To run it on a computer: `python3 -m http.server` in this folder, then open http
 - `js/blocks/app.js` the screens, `sketch.js` lines and arcs on a page, `scene.js` the 3D view
 - `js/blocks/place.js` where a shape sits, tilts and repeats; `handles.js` the Move, Turn and Size handles on the model
 - `js/blocks/dome.js` the smooth skin over a domed side
+- `js/blocks/texture.js` bricks, shingles and other textures, laid on the finished solid with Manifold; `texlist.js` their names
 - `js/blocks/engine.js` replays a build's steps on the CAD engine, in `worker.js`
 - `vendor/occt/wasm.js` is `occt-wasm.wasm` from the npm package occt-wasm 5.29.0, gzipped and base64 encoded, unchanged
 

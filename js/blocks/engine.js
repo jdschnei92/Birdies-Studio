@@ -3,6 +3,7 @@
 import { OcctKernel } from '../../vendor/occt/index.js';
 import { BED, HOLES, add, app, cross, dir, dot, frameOf, inv, matrix, mul, patFrame, qAxis, qMul, repeats, same, seat, shiftBy, spots, tall, turnOf, unit, wayOf } from './place.js';
 import { skin } from './dome.js';
+import * as X from './texture.js';
 import { expand, islands, moved } from './sketch.js';
 
 let K = null;
@@ -10,7 +11,7 @@ const V = (p) => ({ x: p[0], y: p[1], z: p[2] }), A = (v) => [v.x, v.y, v.z];
 /** A problem worth telling her about, in plain words. */
 class Oops extends Error {}
 
-export async function init(createModule, wasm) { K = await OcctKernel.init({ createModule, wasm }); }
+export async function init(createModule, wasm) { K = await OcctKernel.init({ createModule, wasm }); await X.initKernel(); }
 
 // ---------- where things sit ----------
 const place = (s, f) => K.transform(s, matrix(f));
@@ -293,7 +294,141 @@ function domed(face, h) {
   if (parts.length !== 1) throw new Oops("This side couldn't be domed.");
   return parts[0];
 }
+// ---------- textures ----------
+// A texture never changes the solid itself. Each step keeps a list of painted sides, { id, face }, and the texture is
+// laid on the finished build at the very end, so drawing, rounding and measuring go on working with clean sides.
+/** The curved side a texture was put on: the nearest one of the same kind. */
+function findCurved(st, ref) {
+  const v = K.makeVertex(...ref.p);
+  let best = null, bd = 25;
+  for (const q of st.shape ? K.getSubShapes(st.shape, 'face') : []) if (K.surfaceType(q) === ref.c) { const d = K.distanceBetween(v, q); if (d < bd) { bd = d; best = q; } }
+  if (!best) throw new Oops('The side for this texture is gone.');
+  return best;
+}
+/** Is face q part of the same surface as the painted one? */
+function onSame(q, face) {
+  const a = planeOf(q), b = planeOf(face);
+  if (a || b) return !!a && !!b && samePlane(a, b, 5e-3) && dot(a.n, b.n) > 0;
+  if (K.surfaceType(q) !== K.surfaceType(face)) return false;
+  const u = K.uvBounds(q);
+  return [[0.37, 0.41], [0.71, 0.66]].every(([i, j]) => { const p = K.pointOnSurface(q, u.uMin + (u.uMax - u.uMin) * i, u.vMin + (u.vMax - u.vMin) * j), w = K.uvFromPoint(face, p), r = K.pointOnSurface(face, w.u, w.v); return Math.hypot(p.x - r.x, p.y - r.y, p.z - r.z) < 0.02; });
+}
+const carried = (paint, moves) => paint.flatMap((t) => moves.map((m) => ({ ...t, face: K.transform(t.face, m) })));
+
+/** A side laid out flat: where a point of it goes (`flat`), and the way back out to the surface (`bend`). */
+function chart(face, turn, fine) {
+  const g = planeOf(face);
+  if (g) {
+    const f = frameOf(g.n, g.d), c = Math.cos((turn * Math.PI) / 180), s = Math.sin((turn * Math.PI) / 180), x = f.x.map((v, i) => v * c + f.y[i] * s), y = f.y.map((v, i) => v * c - f.x[i] * s);
+    const wall = Math.abs(g.n[2]) < 0.3 && !turn, t0 = wall ? f.o[2] / y[2] : 0; // rows on upright walls start at the table, so they meet at the corners
+    return { ps: 0, pt: 0, st: () => 1, step: [0, 0], fit: !wall, flat: (p) => { const q = add(p, f.o, -1); return [dot(q, x), dot(q, y) + t0]; }, bend: (a, b, h) => [0, 1, 2].map((i) => f.o[i] + x[i] * a + y[i] * (b - t0) + f.n[i] * h) };
+  }
+  const kind = K.surfaceType(face), b = K.uvBounds(face), P = (u, v) => A(K.pointOnSurface(face, u, v)), gap = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+  const round = ['cylinder', 'cone', 'sphere', 'torus'].includes(kind), um = (b.uMin + b.uMax) / 2, vm = (b.vMin + b.vMax) / 2;
+  let pu = round ? Math.PI * 2 : 0;
+  const pv = kind === 'torus' ? Math.PI * 2 : 0;
+  if (!pu && [0.2, 0.5, 0.8].every((k) => { const v = b.vMin + (b.vMax - b.vMin) * k; return gap(P(b.uMin, v), P(b.uMax, v)) < 1e-3; })) pu = b.uMax - b.uMin;
+  // a ruler along each direction: how many millimetres from the start
+  const ruler = (from, size, at) => { const n = 240, l = [0]; let p = at(from); for (let i = 1; i <= n; i++) { const q = at(from + (size * i) / n); l.push(l[i - 1] + gap(p, q)); p = q; } const L = l[n];
+    const to = (w) => { const k = Math.max(0, Math.min(n - 1e-9, ((w - from) / size) * n)), i = Math.floor(k); return l[i] + (l[i + 1] - l[i]) * (k - i) + (((w - from) / size) * n - k) * (L / n); };
+    const back = (d) => { if (d <= 0) return from + (d / L) * size; if (d >= L) return from + size + ((d - L) / L) * size; let a = 0, c = n; while (c - a > 1) { const m = (a + c) >> 1; if (l[m] <= d) a = m; else c = m; } return from + (size * (a + (d - l[a]) / (l[a + 1] - l[a] || 1))) / n; };
+    return { L, to, back }; };
+  const u0 = pu ? (round ? 0 : b.uMin) : b.uMin, U = ruler(u0, pu || b.uMax - b.uMin, (u) => P(u, vm)), W = ruler(pv ? 0 : b.vMin, pv || b.vMax - b.vMin, (v) => P(um, v));
+  if (!(U.L > 1e-3 && W.L > 1e-3)) return null;
+  const e = 1e-3, slope = (u, v) => gap(P(u - e * (b.uMax - b.uMin), v), P(u + e * (b.uMax - b.uMin), v)), s0 = slope(um, vm) || 1, wide = [];
+  for (let i = 0; i <= 60; i++) wide.push(slope(um, W.back((W.L * i) / 60)) / s0);
+  // t goes up the side, and s to the right as seen from outside
+  const a0 = P(um, vm), dv = add(P(um, vm + e * (b.vMax - b.vMin)), a0, -1), du = add(P(um + e * (b.uMax - b.uMin), vm), a0, -1), n = A(K.surfaceNormal(face, um, vm)), ft = dv[2] < -1e-3 * Math.hypot(...dv) ? -1 : 1, hand = dot(cross(du, dv), n) > 0 ? 1 : -1, fs = ft * hand;
+  const S = (d) => (fs > 0 ? d : U.L - d), R = (d) => (ft > 0 ? d : W.L - d), per = (d, p) => (p ? ((d % p) + p) % p : d);
+  const ps = pu ? U.L : 0, pt = pv ? W.L : 0;
+  // where a point lies on a free-form side: start from the nearest of a grid of points and close in (asking the modeller takes far longer)
+  let net = null;
+  const seek = (p) => {
+    const N = 48, U1 = b.uMax - b.uMin, V1 = b.vMax - b.vMin;
+    if (!net) { net = []; for (let i = 0; i <= N; i++) for (let j = 0; j <= N; j++) { const u = b.uMin + (U1 * i) / N, v = b.vMin + (V1 * j) / N; net.push([u, v, ...P(u, v)]); } }
+    let u = 0, v = 0, bd = Infinity;
+    for (const q of net) { const d = (q[2] - p[0]) ** 2 + (q[3] - p[1]) ** 2 + (q[4] - p[2]) ** 2; if (d < bd) { bd = d; u = q[0]; v = q[1]; } }
+    const hu = U1 * 1e-4, hv = V1 * 1e-4, into = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+    for (let i = 0; i < 12; i++) {
+      const q = P(u, v), su = u + hu > b.uMax ? -hu : hu, sv = v + hv > b.vMax ? -hv : hv, r = add(p, q, -1), a = add(P(u + su, v), q, -1).map((x) => x / su), c = add(P(u, v + sv), q, -1).map((x) => x / sv);
+      const aa = dot(a, a), ac = dot(a, c), cc = dot(c, c), D = aa * cc - ac * ac; if (Math.hypot(...r) < 1e-4 || D < 1e-14) break;
+      const u2 = into(u + (dot(r, a) * cc - dot(r, c) * ac) / D, b.uMin, b.uMax), v2 = into(v + (dot(r, c) * aa - dot(r, a) * ac) / D, b.vMin, b.vMax);
+      if (Math.abs(u2 - u) < U1 * 1e-7 && Math.abs(v2 - v) < V1 * 1e-7) break;
+      u = u2; v = v2;
+    }
+    return gap(P(u, v), p) < 0.02 ? { u, v } : K.uvFromPoint(face, V(p));
+  };
+  // how long a straight bit may be before it strays from the curve, each way
+  const sag = (x) => { let most = 0; for (const i of [0.1, 0.3, 0.5, 0.7, 0.9]) for (const j of [0.1, 0.3, 0.5, 0.7, 0.9]) { const c = [U.L * i, W.L * j], g = (k) => { const q = [...c]; q[x] += k; return P(U.back(q[0]), W.back(q[1])); }, [p, q, r] = [g(-0.5), g(0), g(0.5)]; most = Math.max(most, Math.hypot(...q.map((v, l) => v - (p[l] + r[l]) / 2))); } return most < 2e-4 ? 0 : Math.max(0.5, Math.sqrt((fine ? 0.03 : 0.08) / most)); };
+  return {
+    ps, pt, fit: false, kind, step: [sag(0), sag(1)],
+    st: (t) => { const k = Math.max(0, Math.min(59.999, (R(per(t, pt)) / W.L) * 60)), i = Math.floor(k); return wide[i] + (wide[i + 1] - wide[i]) * (k - i); },
+    flat: (p) => { const q = round ? K.uvFromPoint(face, V(p)) : seek(p); return [S(U.to(q.u)), R(W.to(q.v))]; },
+    bend: (s, t, h) => { const u = U.back(S(per(s, ps))), v = W.back(R(per(t, pt))); return add(P(u, v), unit(A(K.surfaceNormal(face, u, v))), h); },
+  };
+}
+
+/** Lay every texture on the build. `m` is its mesh from describe(), `fs` its faces in the same order. Returns the new mesh, and what happened for each texture step. */
+let laid = new Map(); // layers worked out before, so changing one side doesn't redo the others
+function textured(st, m, fs) {
+  const said = {}, paint = new Map(), on = {};
+  for (const t of st.paint || []) said[t.id] = { err: 'The side for this texture is gone.' };
+  fs.forEach((q, i) => { for (const t of st.paint || []) if (onSame(q, t.face) && K.distanceBetween(q, t.face) < 0.01) { paint.set(i, t); on[i] = t.id; said[t.id] = {}; } });
+  const live = [...paint].filter(([, t]) => Math.abs(t.d) >= 0.05);
+  if (!live.length) return { said, on };
+  const near = X.neighbours(m), deep = new Map(live.map(([i, t]) => [i, t.d])), keep = new Map(), layers = [];
+  for (const [i, t] of live) if (t.d < 0) { const d = -Math.min(-t.d, X.behind(m, near, i, (j) => (j !== i && keep.has(j) ? -keep.get(j) : 0))); keep.set(i, d); deep.set(i, d); said[t.id].used = Math.min(said[t.id].used ?? 9, -d); }
+  for (const [i, t] of live) {
+    const d = deep.get(i), f = m.faces[i], at = new Map(), edges = X.rim(m, near, i);
+    if (Math.abs(d) < 0.1) continue;
+    const key = JSON.stringify([t.k, d, t.size, t.turn, m.dev, edges.map((e) => [Math.round(e.bend * 100), d > 0 ? Math.max(0, deep.get(e.to) || 0) : 0]), Array.from(m.idx.subarray(f.a, f.a + f.n), (v) => [0, 1, 2].map((j) => Math.round(m.pos[v * 3 + j] * 500)).join())]);
+    let l = laid.get(key);
+    if (!l) {
+      try {
+        const c = chart(fs[i], t.turn || 0, m.dev < 0.03);
+        if (!c) continue;
+        const pts = (v) => { let p = at.get(v); if (!p) at.set(v, (p = c.flat([m.pos[v * 3], m.pos[v * 3 + 1], m.pos[v * 3 + 2]]))); return p; }, tris = [], corner = [];
+        for (let q = f.a; q < f.a + f.n; q += 3) {
+          let p = [0, 1, 2].map((j) => [...pts(m.idx[q + j])]);
+          // a point at the very tip can be anywhere round it, and a triangle across the join comes back in one piece
+          if (c.ps) { const tip = p.findIndex((a) => c.st(a[1]) < 1e-3), ref = p[tip === 0 ? 1 : 0]; p.forEach((a, j) => { if (j !== tip) a[0] -= c.ps * Math.round((a[0] - ref[0]) / c.ps); }); if (tip >= 0) p[tip][0] = (p[(tip + 1) % 3][0] + p[(tip + 2) % 3][0]) / 2; const k = Math.floor((p[0][0] + p[1][0] + p[2][0]) / 3 / c.ps); p.forEach((a) => { a[0] -= k * c.ps; }); }
+          if (c.pt) { p.forEach((a) => { a[1] -= c.pt * Math.round((a[1] - p[0][1]) / c.pt); }); const k = Math.floor((p[0][1] + p[1][1] + p[2][1]) / 3 / c.pt); p.forEach((a) => { a[1] -= k * c.pt; }); }
+          corner.push(...p);
+          const w = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
+          if (Math.abs(w) > 1e-9) tris.push(w > 0 ? p : [p[0], p[2], p[1]]);
+        }
+        const strips = [], cuts = [], wings = [];
+        for (const e of edges) {
+          const j = e.c - f.a, t3 = j - (j % 3), a = corner[j], b = corner[t3 + ((j + 1) % 3)], z = corner[t3 + ((j + 2) % 3)], L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+          if (L < 1e-6) continue;
+          let o = [(b[1] - a[1]) / L, (a[0] - b[0]) / L]; if ((z[0] - a[0]) * o[0] + (z[1] - a[1]) * o[1] > 0) o = [-o[0], -o[1]];
+          const quad = (k0, k1) => { const q = [[a[0] + o[0] * k0, a[1] + o[1] * k0], [b[0] + o[0] * k0, b[1] + o[1] * k0], [b[0] + o[0] * k1, b[1] + o[1] * k1], [a[0] + o[0] * k1, a[1] + o[1] * k1]], w = (q[1][0] - q[0][0]) * (q[2][1] - q[0][1]) - (q[1][1] - q[0][1]) * (q[2][0] - q[0][0]); return w > 0 ? q : q.reverse(); };
+          const other = deep.get(e.to) || 0;
+          // two raised sides meeting at a corner: both reach round it, so the corner is filled
+          if (d > 0 && other > 0 && e.bend > 0.4 && e.bend < 2.2 && (!c.kind || c.kind === 'cylinder' || c.kind === 'cone')) { const w = Math.tan(e.bend / 2) * Math.min(d, other); strips.push(quad(-0.05, w)); wings.push({ a, b, o: [o[0] * w, o[1] * w] }); }
+          // pressing in beside a sharp edge would come out of the other side
+          if (d < 0 && e.bend > 1.65) cuts.push(quad(0.1, -(0.6 - d * Math.tan(e.bend - Math.PI / 2))));
+        }
+        for (const p of wings) for (const q of wings) if (p !== q && Math.hypot(p.b[0] - q.a[0], p.b[1] - q.a[1]) < 1e-4 && Math.abs(p.o[0] * q.o[1] - p.o[1] * q.o[0]) > 0.02) { const r = [p.b, add([...p.b, 0], [...p.o, 0]).slice(0, 2), [p.b[0] + p.o[0] + q.o[0], p.b[1] + p.o[1] + q.o[1]], [p.b[0] + q.o[0], p.b[1] + q.o[1]]], w = (r[1][0] - r[0][0]) * (r[2][1] - r[0][1]) - (r[1][1] - r[0][1]) * (r[2][0] - r[0][0]); strips.push(w > 0 ? r : r.reverse()); }
+        const all = [...corner, ...strips.flat()], lo = (k) => all.reduce((v, p) => Math.min(v, p[k]), Infinity), hi = (k) => all.reduce((v, p) => Math.max(v, p[k]), -Infinity);
+        l = X.scoped(() => X.layer({ ...c, tris, strips, cuts, s0: lo(0), s1: hi(0), t0: lo(1), t1: hi(1) }, { k: t.k, d, size: t.size }));
+      } catch (e) { console.warn('texture', t.k, e.message || e); said[t.id] = { err: "This texture couldn't be put on this side. Try another one." }; continue; }
+      if (laid.size > 80) laid.delete(laid.keys().next().value);
+      laid.set(key, l);
+    }
+    layers.push(...l);
+  }
+  const mesh = layers.length ? X.dress(m, layers) : null;
+  if (layers.length && !mesh) for (const [, t] of live) said[t.id] = { err: "Textures can't be put on this build. Try undoing the last round edge." };
+  return { said, on, mesh };
+}
+
 const STEPS = {
+  texture(st, f) {
+    if (!st.shape) throw new Oops('The side for this texture is gone.');
+    const face = f.f.c ? findCurved(st, f.f) : findFace(st, f.f).face;
+    return { shape: st.shape, paint: [...st.paint, { id: f.id, k: f.k, d: f.d, size: f.size || 1, turn: f.turn || 0, face }] };
+  },
   dome(st, f) {
     if (Math.abs(f.h) < 0.05) return null;
     const g = findFace(st, f.f), page = frameOf(g.n, g.d), s = domed(K.transform(g.face, inv(matrix(page))), Math.abs(f.h));
@@ -335,7 +470,8 @@ const STEPS = {
   face(st, f) {
     const g = findFace(st, f.f), h = f.thru ? -span(st) : f.h;
     if (Math.abs(h) < 0.01) return null;
-    return { tool: K.extrude(g.face, ...g.n.map((v) => v * h)), cut: h < 0 };
+    const paint = st.paint.map((t) => (onSame(g.face, t.face) && K.distanceBetween(g.face, t.face) < 0.01 ? { ...t, face: K.translate(g.face, ...g.n.map((v) => v * h)) } : t)); // its texture goes with it
+    return { tool: K.extrude(g.face, ...g.n.map((v) => v * h)), cut: h < 0, paint };
   },
   solid(st, f) {
     const page = pageFor(st, f.on), hole = HOLES.has(f.k), d = { ...f.d }, q = turnOf(f);
@@ -347,7 +483,8 @@ const STEPS = {
   part(st, f) {
     const { me, rest } = partOf(st, f), parts = copied(K.transform(me, seat(f)), f.pat, BED), all = joined(parts);
     const shape = rest.length ? tidy(K.fuse(gather(rest), all)) : gather(solidsOf(all));
-    return { shape, parts, joins: solidsOf(shape).length < rest.length + solidsOf(all).length };
+    const mine = (t) => K.distanceBetween(t.face, me) < 0.01;
+    return { shape, parts, paint: [...st.paint.filter((t) => !mine(t)), ...carried(st.paint.filter(mine), spots(f, BED))], joins: solidsOf(shape).length < rest.length + solidsOf(all).length };
   },
   round(st, f) {
     if (!st.shape) throw new Oops("There's nothing to round yet.");
@@ -403,14 +540,14 @@ const STEPS = {
   },
   mirror(st, f) {
     const g = findFace(st, f.f), n = V(g.n), p = V(g.n.map((v) => v * g.d));
-    return { tool: K.mirror(st.shape, p, n), cut: false };
+    return { tool: K.mirror(st.shape, p, n), cut: false, paint: [...st.paint, ...st.paint.map((t) => ({ ...t, face: K.mirror(t.face, p, n) }))] };
   },
 };
 
 // ---------- replaying the steps ----------
 let states = []; // one per step done: { key, mark, shape, planes, err, used }
 function step(prev, f) {
-  const st = { shape: prev.shape, planes: new Map(prev.planes), err: '', used: undefined, twist: null };
+  const st = { shape: prev.shape, planes: new Map(prev.planes), paint: prev.paint, err: '', used: undefined, twist: null };
   try {
     const r = STEPS[f.t](prev, f);
     if (r) {
@@ -421,10 +558,12 @@ function step(prev, f) {
         st.joins = r.joins || (f.t === 'solid' && f.on === 'bed' && !r.cut && !!prev.shape && solidsOf(st.shape).length <= solidsOf(prev.shape).length);
       } else st.shape = r.shape;
       st.used = r.used; st.twist = r.twist;
+      if (r.paint) st.paint = r.paint;
+      if (f.t === 'texture') st.twist = prev.twist;
       K.getSubShapes(st.shape, 'face').forEach((q, i) => { const g = planeOf(q); if (g && ![...st.planes.values()].some((o) => samePlane(o, g))) st.planes.set(`${f.id}.r${i}`, g); });
     }
   } catch (e) {
-    st.shape = prev.shape; st.planes = prev.planes;
+    st.shape = prev.shape; st.planes = prev.planes; st.paint = prev.paint;
     st.err = e instanceof Oops ? e.message : "That didn't work. Try a slightly different size.";
     if (!(e instanceof Oops)) console.warn(f.t, e.message);
   }
@@ -436,10 +575,10 @@ function replay(feats) {
   while (i < states.length && i < keys.length && states[i].key === keys[i]) i++;
   if (i < feats.length && i < states.length) { K.releaseSince(states[i].mark); states.length = i; }
   for (; i < feats.length; i++) {
-    const mark = K.checkpoint(), prev = states[i - 1] || { shape: null, planes: new Map() };
+    const mark = K.checkpoint(), prev = states[i - 1] || { shape: null, planes: new Map(), paint: [] };
     states.push({ ...step(prev, feats[i]), key: keys[i], mark });
   }
-  return states[feats.length - 1] || { shape: null, planes: new Map() };
+  return states[feats.length - 1] || { shape: null, planes: new Map(), paint: [] };
 }
 
 /** What each edge is like: whether it is a real corner, and which planes meet there. */
@@ -471,7 +610,7 @@ function describe(st, dev = 0.06, ang = 0.22) {
     const fi = gi ? gi[i] : i, g = planeOf(faces[fi]);
     let k = null;
     if (g) for (const [n, o] of st.planes) if (samePlane(o, g)) { k = n; break; }
-    out.push({ a: m.faceGroups[i * 3], n: m.faceGroups[i * 3 + 1], plane: g, k, wires: g ? K.subShapeCount(faces[fi], 'wire') : 0, s: piece[fi] || 0 });
+    out.push({ a: m.faceGroups[i * 3], n: m.faceGroups[i * 3 + 1], plane: g, k, i: fi, c: g ? null : K.surfaceType(faces[fi]), wires: g ? K.subShapeCount(faces[fi], 'wire') : 0, s: piece[fi] || 0 });
   }
   const info = edgeInfo(s, edges, st.planes), w = K.wireframe(s, { source: 'triangulation' }), lines = [];
   for (let i = 0; i * 3 < w.edgeGroups.length; i++) {
@@ -481,10 +620,23 @@ function describe(st, dev = 0.06, ang = 0.22) {
   }
   const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity], P = m.positions;
   for (let i = 0; i < P.length; i++) { const k = i % 3; if (P[i] < b[k]) b[k] = P[i]; if (P[i] > b[k + 3]) b[k + 3] = P[i]; }
-  return { pos: m.positions.slice(), nor: m.normals.slice(), idx: m.indices.slice(), faces: out, edges: lines, box: b, pieces: K.subShapeCount(s, 'solid') };
+  return { pos: m.positions.slice(), nor: m.normals.slice(), idx: m.indices.slice(), faces: out, edges: lines, box: b, pieces: K.subShapeCount(s, 'solid'), dev };
+}
+/** describe(), with the textures on. `skin` is what the finished surface looks like; picking still goes by the plain sides. */
+function finished(st, dev, ang, plain) {
+  const m = describe(st, dev, ang);
+  if (!m || !st.paint.length) return { m, said: {} };
+  const all = K.getSubShapes(st.shape, 'face'), { said, on, mesh } = textured(st, m, m.faces.map((f) => all[f.i]));
+  m.faces.forEach((f, i) => { if (on[i]) { f.tex = on[i]; f.up = Math.max(0, st.paint.find((t) => t.id === on[i]).d); } });
+  if (mesh) {
+    const P = mesh.pos, b = (m.full = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity]);
+    for (let i = 0; i < P.length; i++) { const k = i % 3; if (P[i] < b[k]) b[k] = P[i]; if (P[i] > b[k + 3]) b[k + 3] = P[i]; }
+    m.skin = plain ? mesh : X.shaded(mesh);
+  }
+  return { m, said };
 }
 
-const NONE = { shape: null, planes: new Map() };
+const NONE = { shape: null, planes: new Map(), paint: [] };
 const before = (i) => states[i - 1] || NONE;
 /** How far a point is from the outside of a solid. */
 const away = (shape, p) => { const v = K.makeVertex(...p); return Math.min(...K.getSubShapes(shape, 'shell').map((s) => K.distanceBetween(v, s))); };
@@ -581,6 +733,7 @@ export const api = {
             movers.push({ id: g.id, shape: STEPS[g.t](st, g).tool, M: q.M });
             return out;
           }
+          if (ref?.c) { const q = mover(ref.p, []); return q ? { ...g, f: { ...ref, p: app(q.M, ref.p) } } : g; }
           if (!ref?.p) return g;
           const face = findFace(st, ref), q = mover(face.p, [ref.k]);
           if (!q) return g;
@@ -595,9 +748,9 @@ export const api = {
   },
   build(feats) {
     const st = replay(feats);
-    const m = K.checkpoint(), model = describe(st);
-    K.releaseSince(m);
-    return { model, steps: states.slice(0, feats.length).map((q) => ({ err: q.err, used: q.used, joins: q.joins })) };
+    const mark = K.checkpoint(), { m: model, said } = finished(st);
+    K.releaseSince(mark);
+    return { model, steps: states.slice(0, feats.length).map((q, i) => ({ err: q.err || said[feats[i].id]?.err || '', used: q.used ?? said[feats[i].id]?.used, joins: q.joins })) };
   },
   /** The page for a drawing made after `feats`, with the outline of the face it lies on. */
   page(feats, on) {
@@ -629,9 +782,13 @@ export const api = {
     } catch (e) { console.warn('outline', e.message); return []; } finally { K.releaseSince(m); }
   },
   stl(feats) {
-    const st = replay(feats), d = describe(st, 0.015, 0.12);
-    if (d) for (let i = 2; i < d.pos.length; i += 3) d.pos[i] -= d.box[2];
-    return d && { pos: d.pos, idx: d.idx };
+    const st = replay(feats), mark = K.checkpoint(), { m } = finished(st, 0.015, 0.12, true), d = m?.skin || m;
+    K.releaseSince(mark);
+    if (!d) return null;
+    let low = Infinity;
+    for (let i = 2; i < d.pos.length; i += 3) low = Math.min(low, d.pos[i]);
+    for (let i = 2; i < d.pos.length; i += 3) d.pos[i] -= low;
+    return { pos: d.pos, idx: d.idx };
   },
   check(feats) { const st = replay(feats); return st.shape ? { valid: K.isValid(st.shape), volume: bulk(st.shape), pieces: K.subShapeCount(st.shape, 'solid') } : null; },
 };

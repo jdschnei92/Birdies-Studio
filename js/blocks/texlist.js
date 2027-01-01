@@ -1,0 +1,2 @@
+// The textures on offer and what they are called. texture.js knows how to make them.
+export const TEXTURES = { brick: 'Brick', blocks: 'Castle blocks', stone: 'Stone', siding: 'Siding', shingles: 'Shingles', scales: 'Scales', wood: 'Wood', cross: 'Crosshatch', honey: 'Honeycomb', basket: 'Basket weave', ridges: 'Ridges', waves: 'Waves', dots: 'Dots', hearts: 'Hearts', stars: 'Stars', flowers: 'Flowers' };
