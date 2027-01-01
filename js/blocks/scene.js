@@ -30,6 +30,7 @@ export class Scene {
     this.mat = new THREE.MeshPhysicalMaterial({ color: 0xff5a76, roughness: 0.45, clearcoat: 0.2, clearcoatRoughness: 0.4, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
     this.mesh = new THREE.Mesh(new THREE.BufferGeometry(), this.mat);
     this.mesh.castShadow = this.mesh.receiveShadow = true;
+    this.pick = new THREE.Mesh(new THREE.BufferGeometry(), this.mat);
     this.lineMat = new THREE.LineBasicMaterial({ color: 0x14213d, transparent: true, opacity: 0.55 });
     this.lines = new THREE.LineSegments(new THREE.BufferGeometry(), this.lineMat);
     this.hi = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({ color: 0x2450d8, transparent: true, opacity: 0.45, depthWrite: false, side: THREE.DoubleSide }));
@@ -99,13 +100,16 @@ export class Scene {
 
   setModel(m) {
     this.model = m;
-    for (const o of [this.mesh, this.lines]) o.geometry.dispose();
+    for (const o of [this.mesh, this.lines, this.pick]) o.geometry.dispose();
     const g = (this.mesh.geometry = new THREE.BufferGeometry()), l = (this.lines.geometry = new THREE.BufferGeometry());
     this.mesh.visible = this.lines.visible = !!m;
     if (m) {
-      g.setAttribute('position', new THREE.BufferAttribute(m.pos, 3));
-      g.setAttribute('normal', new THREE.BufferAttribute(m.nor, 3));
-      g.setIndex(new THREE.BufferAttribute(m.idx, 1));
+      // pointing always goes by the plain sides; with textures on, the screen shows `skin` instead
+      const q = m.skin ? (this.pick.geometry = new THREE.BufferGeometry()) : (this.pick.geometry = g);
+      q.setAttribute('position', new THREE.BufferAttribute(m.pos, 3));
+      q.setAttribute('normal', new THREE.BufferAttribute(m.nor, 3));
+      q.setIndex(new THREE.BufferAttribute(m.idx, 1));
+      if (m.skin) { g.setAttribute('position', new THREE.BufferAttribute(m.skin.pos, 3)); g.setAttribute('normal', new THREE.BufferAttribute(m.skin.nor, 3)); }
       const p = [];
       for (const e of m.edges) for (let i = 0; i + 5 < e.pts.length; i += 3) p.push(...e.pts.slice(i, i + 6));
       l.setAttribute('position', new THREE.Float32BufferAttribute(p, 3));
@@ -131,7 +135,9 @@ export class Scene {
       const idx = new Uint32Array(list.reduce((n, i) => n + m.faces[i].n, 0));
       let at = 0;
       for (const i of list) { const f = m.faces[i]; idx.set(m.idx.subarray(f.a, f.a + f.n), at); at += f.n; }
-      this.hi.geometry.setAttribute('position', new THREE.BufferAttribute(m.pos, 3));
+      let pos = m.pos;
+      if (list.some((i) => m.faces[i].up)) { pos = m.pos.slice(); for (const i of list) { const f = m.faces[i]; if (f.up) for (const v of new Set(m.idx.subarray(f.a, f.a + f.n))) for (let k = 0; k < 3; k++) pos[v * 3 + k] += m.nor[v * 3 + k] * (f.up + 0.05); } } // over the top of a raised texture
+      this.hi.geometry.setAttribute('position', new THREE.BufferAttribute(pos, 3));
       this.hi.geometry.setIndex(new THREE.BufferAttribute(idx, 1));
     }
     this.draw();
@@ -202,7 +208,7 @@ export class Scene {
   /** The face under the pointer: { i, p }. */
   face(e, m = this.model) {
     if (!m) return null;
-    let mesh = this.mesh;
+    let mesh = this.pick;
     if (m !== this.model) { // picking on the model as it was before this step
       const g = new THREE.BufferGeometry();
       g.setAttribute('position', new THREE.BufferAttribute(m.pos, 3)); g.setAttribute('normal', new THREE.BufferAttribute(m.nor, 3)); g.setIndex(new THREE.BufferAttribute(m.idx, 1));
