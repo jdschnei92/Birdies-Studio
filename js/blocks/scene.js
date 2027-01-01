@@ -27,7 +27,9 @@ export class Scene {
     key.shadow.radius = 6;
     key.shadow.normalBias = 0.3;
     s.add(key, key.target);
-    this.mat = new THREE.MeshPhysicalMaterial({ color: 0xff5a76, roughness: 0.45, clearcoat: 0.2, clearcoatRoughness: 0.4, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
+    this.mat = new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.45, clearcoat: 0.2, clearcoatRoughness: 0.4, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
+    this.toolMat = new THREE.MeshPhysicalMaterial({ roughness: 0.45, clearcoat: 0.2, clearcoatRoughness: 0.4 });
+    this.hue = () => '#ff4f70'; // the color of each separate part, by its number
     this.mesh = new THREE.Mesh(new THREE.BufferGeometry(), this.mat);
     this.mesh.castShadow = this.mesh.receiveShadow = true;
     this.pick = new THREE.Mesh(new THREE.BufferGeometry(), this.mat);
@@ -49,7 +51,7 @@ export class Scene {
     this.board.add(this.grid(120, 0x7d97ea, 0x2450d8), sheet);
     this.props = new THREE.Group();
     this.tool = new THREE.Group(); this.toolGeo = new THREE.BufferGeometry();
-    this.ghostMat = new THREE.MeshBasicMaterial({ color: 0x2450d8, transparent: true, opacity: 0.35, depthWrite: false });
+    this.ghostMat = new THREE.MeshBasicMaterial({ color: 0x2450d8, transparent: true, opacity: 0.35, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
     s.add(this.board, this.props, this.tool);
     this.ctl = new OrbitControls(this.cam, r.domElement);
     this.ctl.enableDamping = false;
@@ -92,7 +94,17 @@ export class Scene {
     this.r.render(this.scene, this.cam);
     this.ondraw?.();
   }
-  color(hex) { this.mat.color.set(hex); this.draw(); }
+  /** `hue` gives the color of a part by its number. */
+  color(hue) { this.hue = hue; this.paint(); this.draw(); }
+  /** Every separate part in its own color. */
+  paint() {
+    const m = this.model;
+    if (!m) return;
+    const g = this.mesh.geometry, c = new Float32Array(g.attributes.position.count * 3), rgb = (m.tints?.length ? m.tints : [0]).map((t) => new THREE.Color(this.hue(t)).toArray()), at = (v, s) => c.set(rgb[s] || rgb[0], v * 3);
+    if (m.skin) for (let v = 0; v < c.length / 3; v++) at(v, m.skin.of ? m.skin.of[v] : 0);
+    else for (const f of m.faces) for (let i = f.a; i < f.a + f.n; i++) at(m.idx[i], f.s);
+    g.setAttribute('color', new THREE.BufferAttribute(c, 3));
+  }
   ghost(on) {
     this.mat.transparent = on; this.mat.opacity = on ? 0.28 : 1; this.mat.depthWrite = !on; this.mat.needsUpdate = true;
     this.mesh.castShadow = !on; this.lineMat.opacity = on ? 0.25 : 0.55;
@@ -113,6 +125,7 @@ export class Scene {
       const p = [];
       for (const e of m.edges) for (let i = 0; i + 5 < e.pts.length; i += 3) p.push(...e.pts.slice(i, i + 6));
       l.setAttribute('position', new THREE.Float32BufferAttribute(p, 3));
+      this.paint();
       this.box = m.box;
     } else this.box = [-20, -20, 0, 20, 20, 20];
     const b = this.box, c = [(b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2], R = Math.max(20, Math.hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]) / 2);
@@ -259,14 +272,15 @@ export class Scene {
 
   // ---------- the shape being moved ----------
   /** Show a shape at some places in the world, without waiting for the modeller. look: 'on' like the build, 'ghost' see-through, 'off' only there to be grabbed. */
-  setTool(mesh, places = [], look = 'on') {
+  setTool(mesh, places = [], look = 'on', tint = 0) {
+    this.toolMat.color.set(this.hue(tint));
     if (this.toolOf !== mesh) {
       this.toolGeo.dispose(); this.toolGeo = new THREE.BufferGeometry(); this.toolOf = mesh;
       if (mesh) { this.toolGeo.setAttribute('position', new THREE.BufferAttribute(mesh.pos, 3)); this.toolGeo.setAttribute('normal', new THREE.BufferAttribute(mesh.nor, 3)); this.toolGeo.setIndex(new THREE.BufferAttribute(mesh.idx, 1)); }
     }
     this.tool.clear();
     if (mesh) for (const m of places) {
-      const o = new THREE.Mesh(this.toolGeo, look === 'ghost' ? this.ghostMat : this.mat);
+      const o = new THREE.Mesh(this.toolGeo, look === 'ghost' ? this.ghostMat : this.toolMat);
       o.matrixAutoUpdate = false; o.matrix.set(...m, 0, 0, 0, 1); o.visible = look !== 'off'; o.castShadow = look === 'on'; o.receiveShadow = true;
       this.tool.add(o);
     }

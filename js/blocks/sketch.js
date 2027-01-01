@@ -1,7 +1,7 @@
 // Lines, arcs and curves on a flat page: making shapes, bending, rounding, trimming and snapping.
 // A path is { id, c: closed, s: [x, y], g: [segments], gen? }. A segment ends at p: L straight, A arc through m, C curve with handles a and b.
 // gen remembers which ready-made shape it is, so its sizes can still be changed.
-import { SHAPES, app, bounds, closeStroke, copies, flatten, smoothCurve, uid } from '../geo.js';
+import { SHAPES, app, bounds, closeStroke, copies, dotsLoop, flatten, smoothCurve, uid } from '../geo.js';
 
 export const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 const lerp = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
@@ -99,7 +99,7 @@ export function regen(path) {
 }
 /** Every point of a path through f. Only for moves, turns and even resizing, which keep arcs round. */
 export function mapped(path, f) {
-  return { ...path, s: f(path.s), g: path.g.map((g) => ({ ...g, p: f(g.p), ...(g.m && { m: f(g.m) }), ...(g.a && { a: f(g.a), b: f(g.b) }) })) };
+  return { ...path, ...(path.dots && { dots: path.dots.map((d) => [...f(d), d[2] || 0]) }), s: f(path.s), g: path.g.map((g) => ({ ...g, p: f(g.p), ...(g.m && { m: f(g.m) }), ...(g.a && { a: f(g.a), b: f(g.b) }) })) };
 }
 /** Move by d, resize by k and turn by deg around the point o. */
 export function moved(path, { d = [0, 0], k = 1, deg = 0, o = [0, 0] }) {
@@ -109,13 +109,16 @@ export function moved(path, { d = [0, 0], k = 1, deg = 0, o = [0, 0] }) {
   for (const q of ['w', 'h', 'cr', 't']) if (gen[q]) gen[q] *= k;
   return regen({ id: path.id, gen, pat: path.pat });
 }
-export const free = (path) => { const { gen, ...p } = path; return gen ? whole(p) : p; };
+export const free = (path) => { const { gen, dots, ...p } = path; return gen ? whole(p) : p; };
 
 /** A freehand line as smooth curves. Closes itself when the ends nearly meet. */
 export function freehand(pts, smooth = 5) {
   const { closed, pts: q } = closeStroke(pts), l = smoothCurve(q, closed, smooth);
   return l && l.p.length > 7 ? { ...fromFlat(l), id: uid() } : null;
 }
+
+/** A smooth curve through dots [x, y, 1 if it is a corner]. It remembers its dots, so they can still be moved. */
+export const dotted = (dots, c, o) => ({ id: uid(), ...o, ...fromFlat(dotsLoop(dots, c)), dots: dots.map(([x, y, k]) => [x, y, k || 0]) });
 
 // ---------- changing lines ----------
 /** Drag a corner: node 0 is the start, node i the end of segment i. */

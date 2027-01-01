@@ -278,6 +278,19 @@ export function shaded({ pos, idx }) {
   return { pos: P, nor: Q };
 }
 
+/** Which separate part of the plain mesh `m` each corner of a textured mesh belongs to, spread out like shaded() does it. */
+export function owners({ pos, idx }, m) {
+  const key = (P, i) => `${Math.round(P[i * 3] * 500)},${Math.round(P[i * 3 + 1] * 500)},${Math.round(P[i * 3 + 2] * 500)}`, known = new Map();
+  for (const f of m.faces) for (let i = f.a; i < f.a + f.n; i++) known.set(key(m.pos, m.idx[i]), f.s);
+  const n = pos.length / 3, ids = new Map(), rep = new Uint32Array(n), up = Uint32Array.from({ length: n }, (_, i) => i), top = (i) => { while (up[i] !== i) i = up[i] = up[up[i]]; return i; };
+  for (let i = 0; i < n; i++) { const k = key(pos, i); if (!ids.has(k)) ids.set(k, i); rep[i] = ids.get(k); }
+  for (let t = 0; t < idx.length; t += 3) { const a = top(rep[idx[t]]); up[top(rep[idx[t + 1]])] = a; up[top(rep[idx[t + 2]])] = a; }
+  const votes = new Map(); // corners the texture left alone say which part they are on
+  for (let i = 0; i < n; i++) { const s = known.get(key(pos, i)); if (s === undefined) continue; const g = top(rep[i]), v = votes.get(g) || votes.set(g, []).get(g); v[s] = (v[s] || 0) + 1; }
+  const won = new Map([...votes].map(([g, v]) => [g, v.reduce((b, c, s) => (c > (v[b] || 0) ? s : b), 0)]));
+  return Uint16Array.from(idx, (i) => won.get(top(rep[i])) ?? 0);
+}
+
 /** What lies round one face of a mesh: the faces across its outline, and how thick the build is behind it. */
 export function neighbours(m) {
   const ids = new Map(), P = m.pos, of = new Uint32Array(P.length / 3), key = (i) => `${Math.round(P[i * 3] * 2e3)},${Math.round(P[i * 3 + 1] * 2e3)},${Math.round(P[i * 3 + 2] * 2e3)}`;

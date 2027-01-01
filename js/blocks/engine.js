@@ -1,7 +1,7 @@
 // The solid modeller behind Building Blocks. A design is a list of steps; this replays them on
 // OpenCascade (exact CAD solids) and hands back plain data to draw. It runs in a worker, see worker.js.
 import { OcctKernel } from '../../vendor/occt/index.js';
-import { BED, HOLES, add, app, cross, dir, dot, frameOf, inv, matrix, mul, patFrame, qAxis, qMul, repeats, same, seat, shiftBy, spots, tall, turnOf, unit, wayOf } from './place.js';
+import { BED, HOLES, acrossOf, add, app, cross, dir, dot, flipOf, frameOf, grown, idle, inv, matrix, mul, patFrame, qAxis, qMat, qMul, repeats, same, seat, shiftBy, spots, tall, turnOf, unit, wayOf } from './place.js';
 import { skin } from './dome.js';
 import * as X from './texture.js';
 import { expand, islands, moved } from './sketch.js';
@@ -264,12 +264,154 @@ function largest(want, make, good = (s) => bulk(s) > 1e-6) {
   return [t, v];
 }
 
-/** The separate part a step means: the one nearest the spot that was tapped. */
+/** The separate part a step means: the one nearest the spot that was tapped. With `one` it is a single piece of it. */
 function partOf(st, f) {
-  const all = solidsOf(st.shape);
+  const all = solidsOf(st.shape), v = K.makeVertex(...f.at), near = (l) => { let k = 0, bd = Infinity; l.forEach((s, j) => { const d = K.distanceBetween(v, s); if (d < bd + 1e-3) { k = j; bd = Math.min(d, bd); } }); return k; };
   if (!all.length) throw new Oops('The part for this step is gone.');
-  const v = K.makeVertex(...f.at), d = all.map((s) => K.distanceBetween(v, s)), i = d.indexOf(Math.min(...d));
-  return { i, me: all[i], rest: all.filter((_, j) => j !== i) };
+  if (!f.one) { const d = all.map((s) => K.distanceBetween(v, s)), i = d.indexOf(Math.min(...d)); return { i, me: all[i], rest: all.filter((_, j) => j !== i) }; }
+  const P = piecesOf(st), k = near(P.map((q) => q.s)), i = st.home[k], mates = P.filter((_, j) => j !== k && st.home[j] === i);
+  const others = all.filter((_, j) => j !== i), left = mates.length ? solidsOf(mates.length > 1 ? tidy(joined(mates.map((q) => q.s))) : mates[0].s) : [];
+  return { i, k, me: P[k].s, rest: [...others, ...left], mates: mates.length };
+}
+/** Everything a part step keeps where it was. */
+const staying = (st, f, { rest }) => (f.copy || f.flip ? solidsOf(st.shape) : rest);
+/** Does this solid have the side a texture was put on? */
+const wears = (s, t) => K.distanceBetween(s, t.face) < 0.01 && K.getSubShapes(s, 'face').some((q) => onSame(q, t.face) && K.distanceBetween(q, t.face) < 0.01);
+
+// ---------- making a part longer, wider or taller ----------
+const boxOf = (s) => { const { positions: p } = K.meshShape(s, { linearDeflection: 0.02, angularDeflection: 0.1 }), b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity]; for (let i = 0; i < p.length; i++) { const k = i % 3; if (p[i] < b[k]) b[k] = p[i]; if (p[i] > b[k + 3]) b[k + 3] = p[i]; } return b; };
+/** Uneven stretching turns every side into a free-form one. This puts the flat ones and the straight lines back. */
+function crisp(s) {
+  const flatten = (f) => {
+    const b = K.uvBounds(f), at = (i, j) => [b.uMin + (b.uMax - b.uMin) * i, b.vMin + (b.vMax - b.vMin) * j], n = A(K.surfaceNormal(f, ...at(0.5, 0.5))), o = A(K.pointOnSurface(f, ...at(0.5, 0.5)));
+    for (const i of [0, 0.25, 0.5, 0.75, 1]) for (const j of [0, 0.25, 0.5, 0.75, 1]) if (Math.abs(dot(add(A(K.pointOnSurface(f, ...at(i, j))), o, -1), n)) > 1e-4) return f;
+    const wire = (w) => K.makeWire(K.getSubShapes(w, 'edge').map((e) => { const r = K.curveParameters(e), p = [0, 0.3, 0.5, 0.8, 1].map((t) => A(K.curvePointAtParam(e, r.first + (r.last - r.first) * t))), d = add(p[4], p[0], -1), l = Math.hypot(...d); return l > 1e-6 && p.every((q) => Math.hypot(...cross(add(q, p[0], -1), d)) / l < 1e-5) ? K.makeLineEdge(V(p[0]), V(p[4])) : e; }));
+    const outer = K.outerWire(f), holes = K.getSubShapes(f, 'wire').filter((w) => !K.isSame(w, outer));
+    let q = K.makeFaceOnSurface(place(poly([[-999, -999], [999, -999], [999, 999], [-999, 999]]), frameOf(n, dot(n, o))), wire(outer));
+    if (holes.length) q = K.addHolesInFace(q, holes.map(wire));
+    return q;
+  };
+  try {
+    const fs = K.getSubShapes(s, 'face'), out = fs.map(flatten);
+    let t = K.getShapeType(s) === 'face' ? out[0] : solidsOf(K.sewAndSolidify(out, 1e-4))[0];
+    if (!t) return s;
+    if (K.getShapeType(s) === 'face') { const g = planeOf(t), m = K.uvBounds(s); return g && dot(g.n, A(K.surfaceNormal(s, (m.uMin + m.uMax) / 2, (m.vMin + m.vMax) / 2))) < 0 ? K.reverseShape(t) : t; }
+    if (K.getVolume(t) < 0) t = K.reverseShape(t);
+    return K.isValid(t) && Math.abs(bulk(t) - bulk(s)) < 1e-3 * Math.abs(bulk(s)) + 0.01 ? t : s;
+  } catch { return s; }
+}
+/** A solid made k[0], k[1], k[2] times as big along the axes, away from 0, 0, 0. Straight-sided ways stay exact; only what really changes shape is stretched. */
+function resized(s, k) {
+  const even = k[0] === k[1] ? k[0] : k[1] === k[2] ? k[1] : 1;
+  let t = even === 1 ? s : K.scale(s, V([0, 0, 0]), even), left = k.map((v) => v / even);
+  const b = boxOf(t), ends = K.getSubShapes(t, 'vertex').map((v) => A(K.vertexPosition(v)));
+  left = left.map((v, i) => {
+    if (Math.abs(v - 1) < 1e-9) return 1;
+    const lo = b[i], L = b[i + 3] - lo, n = [0, 1, 2].map((j) => (j === i ? 1 : 0));
+    if (!ends.length || ends.some((p) => Math.abs(p[i] - lo) > 1e-3 && Math.abs(p[i] - lo - L) > 1e-3)) return v;
+    try { // the same all the way along: just longer or shorter
+      const q = K.stretch(t, V(n.map((z) => z * (v > 1 ? lo + L / 2 : lo + L - (L * v) / 2))), V(n), L * (v - 1)), by = lo * v - lo;
+      if (!K.isValid(q) || Math.abs(bulk(q) - bulk(t) * v) > 0.01 * bulk(t) * v) return v;
+      t = K.translate(q, ...n.map((z) => z * by)); return 1;
+    } catch { return v; }
+  });
+  return left.every((v) => v === 1) ? t : crisp(K.generalTransform(t, [left[0], 0, 0, 0, 0, left[1], 0, 0, 0, 0, left[2], 0]));
+}
+const straight = (m) => [[0, 1], [0, 2], [1, 2]].every(([i, j]) => Math.abs(m[i] * m[j] + m[i + 4] * m[j + 4] + m[i + 8] * m[j + 8]) < 1e-6) && [0, 1, 2].every((i) => Math.abs(Math.hypot(m[i], m[i + 4], m[i + 8]) - 1) < 1e-6);
+/** A side carried along by any of these moves. */
+const taken = (face, m) => (straight(m) ? K.transform(face, m) : crisp(K.generalTransform(face, m)));
+/** Where a part step puts a solid: sized, turned, moved, and every copy or its mirror image. */
+function reposed(s, f) {
+  const k = grown(f);
+  if (k.some((v) => v !== 1)) {
+    const own = mul(shiftBy(...f.c), qMat(f.q0 || [0, 0, 0, 1]));
+    s = K.transform(resized(K.transform(s, inv(own)), k), own);
+  }
+  s = K.transform(s, seat({ ...f, d: undefined }));
+  if (f.flip) { const n = acrossOf(f.flip); return [K.mirror(s, V([f.flip.cx || 0, f.flip.cy || 0, f.flip.cz || 0]), V(n))]; }
+  return copied(s, f.pat, BED);
+}
+
+// ---------- the pieces a build is made of ----------
+// The build itself is always one joined-up shape. The pieces it came from are only worked out when she picks one, so they
+// cost nothing until then. Something begun on the table is a piece, and so is every copy; what is built on a piece belongs to it.
+const touching = (a, b) => { const p = K.getBoundingBox(a), q = K.getBoundingBox(b), e = 0.01; return p.xmin < q.xmax + e && q.xmin < p.xmax + e && p.ymin < q.ymax + e && q.ymin < p.ymax + e && p.zmin < q.zmax + e && q.zmin < p.zmax + e && K.distanceBetween(a, b) < 1e-3; };
+const cornerOf = (s) => K.getSubShapes(s, 'vertex')[0];
+function piecesOf(st) {
+  if (!st.shape) return [];
+  if (st.pcs) return st.pcs;
+  const from = []; // the steps whose pieces aren't known yet, oldest first
+  for (let i = st.i; i >= 0 && !states[i].pcs; i--) from.unshift(states[i]);
+  for (const s of from) {
+    const mark = K.checkpoint();
+    let l;
+    try { l = piecesAfter(states[s.i - 1], s); } catch (e) { console.warn('pieces', s.f.t, e.message); l = []; }
+    // a piece standing by itself is exactly that solid; a solid no piece accounts for is a new one
+    const solids = solidsOf(s.shape);
+    let home = l.map((q) => { const v = cornerOf(q.s), d = solids.map((z) => K.distanceBetween(v, z)); return d.indexOf(Math.min(...d)); });
+    solids.forEach((z, i) => { const n = home.filter((h) => h === i).length; if (n === 1) l[home.indexOf(i)] = { ...l[home.indexOf(i)], s: z }; if (!n) { l.push({ id: `${s.f.id}+${i}`, s: z }); home.push(i); } });
+    Object.assign(s, { pcs: l, home, pcsAt: mark });
+  }
+  return st.pcs;
+}
+const sameEdge = (e, q) => { const r = K.curveParameters(e); return [0.5, 0.15, 0.85].every((t) => K.distanceBetween(K.makeVertex(...A(K.curvePointAtParam(e, r.first + (r.last - r.first) * t))), q) < 1e-3); };
+function piecesAfter(prev, st) {
+  const f = st.f, r = st.r, P = prev ? piecesOf(prev) : [];
+  if (st.err || !r || f.t === 'texture' || r.idle) return P;
+  const split = (q, s) => solidsOf(s).map((z) => [z, bulk(z)]).sort((a, b) => b[1] - a[1]).map(([z], i) => ({ ...q, id: i ? `${q.id}/${f.id}.${i}` : q.id, s: z }));
+  const fresh = (s, o) => solidsOf(s).map((z, i) => ({ id: i ? `${f.id}.${i}` : f.id, s: z, ...o }));
+  if (f.t === 'part') {
+    const me = P.filter((_, j) => (f.one ? j === r.k : prev.home[j] === r.i)), q = qMul(turnOf(f), [0, 0, 0, 1]);
+    const put = me.flatMap((p) => reposed(p.s, f).map((s, c) => ({ id: f.copy || f.flip || c ? `${p.id}~${f.id}.${c}` : p.id, s, q: f.flip || c ? undefined : qMul(q, p.q || [0, 0, 0, 1]), by: f.id })));
+    return [...(f.copy || f.flip ? P : P.filter((p) => !me.includes(p))), ...put];
+  }
+  if (f.t === 'mirror') { const g = findFace(prev, f.f), n = V(g.n), o = V(g.n.map((v) => v * g.d)); return P.flatMap((p) => { const m = K.mirror(p.s, o, n); return touching(p.s, m) ? split(p, tidy(K.fuse(p.s, m))) : [p, { id: `${p.id}~${f.id}`, s: m }]; }); }
+  if (f.t === 'lid') return P; // the lid itself is found as a new solid
+  const now = solidsOf(st.shape), members = (i) => P.filter((_, j) => prev.home[j] === i), old = solidsOf(prev?.shape);
+  if (f.t === 'hollow' || f.t === 'round') return now.length !== old.length ? [] : old.flatMap((_, i) => {
+    const m = members(i);
+    if (m.length < 2) return m.map((p) => ({ ...p, s: now[i] }));
+    if (f.t === 'hollow') return i === r.at ? [{ id: m[0].id, s: now[i] }] : m; // hollowed out together, so they are one from now on
+    return m.map((p) => { // round each piece's own edges. The corner where two of them meet belongs to neither
+      const es = K.getSubShapes(p.s, 'edge'), by = new Map();
+      for (const { e, r: size, i: at } of r.edges) if (at === i && touching(e, p.s)) { const k = es.findIndex((q) => touching(e, q) && sameEdge(e, q)); if (k >= 0) by.set(k, size); }
+      if (!by.size) return p;
+      const l = [...by.keys()].map((k) => es[k]), size = Math.min(...by.values());
+      try { const s = f.bevel ? K.chamfer(p.s, l, size) : K.fillet(p.s, l, size); if (K.isValid(s) && solidsOf(s).length === 1) return { ...p, s: solidsOf(s)[0] }; } catch { /* too tight on its own */ }
+      return p;
+    });
+  });
+  const tool = r.parts ? joined(r.parts) : r.tool;
+  if (r.cut) return P.flatMap((p) => { if (!touching(p.s, tool)) return [p]; const s = tidy(K.cut(p.s, tool)); return s ? split(p, s) : []; });
+  const on = f.on || f.f, spin = f.t === 'solid' && f.on === 'bed' ? { q: turnOf(f) } : {};
+  if (!P.length || on === 'bed' || on.board) return [...P, ...fresh(tool, spin)];
+  if (f.t === 'face') { // pulling a side that runs over several pieces makes each of them bigger
+    const own = P.map((p) => K.getSubShapes(p.s, 'face').filter((q) => onSame(q, r.face) && K.distanceBetween(q, r.face) < 0.01));
+    if (own.filter((l) => l.length).length > 1) return P.flatMap((p, j) => (own[j].length ? split(p, tidy(K.fuse(p.s, K.common(tool, joined(own[j].map((q) => K.extrude(q, ...r.by))))))) : [p]));
+  }
+  const spot = K.makeVertex(...(on.spot ? onSkin(prev, on.spot).o : findFace(prev, on).p)), hit = P.filter((p) => touching(p.s, tool)), host = [...hit].reverse().find((p) => K.distanceBetween(spot, p.s) < 1e-3) || hit[hit.length - 1];
+  return host ? P.flatMap((p) => (p === host ? split(p, tidy(K.fuse(p.s, tool))) : [p])) : [...P, ...fresh(tool, {})];
+}
+
+// ---------- one color for everything that is joined ----------
+/** A color number for each separate part: 0 is the build's own color. Parts that join take the older one's color. */
+function tints(st) {
+  if (!st.shape) return [];
+  if (st.tint) return st.tint;
+  const now = solidsOf(st.shape);
+  if (now.length === 1) return (st.tint = [0]);
+  const prev = states[st.i - 1], f = st.f, r = st.r;
+  if (prev && st.shape === prev.shape) return (st.tint = tints(prev));
+  const was = solidsOf(prev?.shape), old = prev ? tints(prev) : [], out = now.map(() => -1), part = f.t === 'part' && r, put = part && joined(r.parts), moved = part && !f.copy && !f.flip && !r.mates;
+  const corners = (l) => l.map((s) => cornerOf(s)), inIt = (v, s) => K.distanceBetween(v, s) < 1e-3, nowAt = corners(now), wasAt = corners(was), putAt = put ? corners(solidsOf(put)) : [];
+  const mine = now.map((s) => putAt.some((v) => inIt(v, s))), order = now.map((s, i) => [i, mine[i] ? 1 : 0, -bulk(s)]).sort((a, b) => a[1] - b[1] || a[2] - b[2]).map((q) => q[0]), used = new Set();
+  for (const i of order) {
+    const from = was.map((_, j) => j).filter((j) => !used.has(j) && (moved && j === r.i ? mine[i] : touching(now[i], was[j]) && (inIt(wasAt[j], now[i]) || inIt(nowAt[i], was[j]))));
+    for (const j of from) used.add(j);
+    if (from.length) out[i] = Math.min(...from.map((j) => old[j]));
+  }
+  for (const i of now.keys()) if (out[i] < 0) { let k = 0; while (out.includes(k)) k++; out[i] = k; }
+  return (st.tint = out);
 }
 /** What fills the space between a flat face and a smooth skin `h` above it, standing on the page. */
 function domed(face, h) {
@@ -313,7 +455,7 @@ function onSame(q, face) {
   const u = K.uvBounds(q);
   return [[0.37, 0.41], [0.71, 0.66]].every(([i, j]) => { const p = K.pointOnSurface(q, u.uMin + (u.uMax - u.uMin) * i, u.vMin + (u.vMax - u.vMin) * j), w = K.uvFromPoint(face, p), r = K.pointOnSurface(face, w.u, w.v); return Math.hypot(p.x - r.x, p.y - r.y, p.z - r.z) < 0.02; });
 }
-const carried = (paint, moves) => paint.flatMap((t) => moves.map((m) => ({ ...t, face: K.transform(t.face, m) })));
+const carried = (paint, moves) => paint.flatMap((t) => moves.map((m) => ({ ...t, face: taken(t.face, m) })));
 
 /** A side laid out flat: where a point of it goes (`flat`), and the way back out to the surface (`bend`). */
 function chart(face, turn, fine) {
@@ -471,7 +613,7 @@ const STEPS = {
     const g = findFace(st, f.f), h = f.thru ? -span(st) : f.h;
     if (Math.abs(h) < 0.01) return null;
     const paint = st.paint.map((t) => (onSame(g.face, t.face) && K.distanceBetween(g.face, t.face) < 0.01 ? { ...t, face: K.translate(g.face, ...g.n.map((v) => v * h)) } : t)); // its texture goes with it
-    return { tool: K.extrude(g.face, ...g.n.map((v) => v * h)), cut: h < 0, paint };
+    return { tool: K.extrude(g.face, ...g.n.map((v) => v * h)), cut: h < 0, paint, face: g.face, by: g.n.map((v) => v * h) };
   },
   solid(st, f) {
     const page = pageFor(st, f.on), hole = HOLES.has(f.k), d = { ...f.d }, q = turnOf(f);
@@ -481,15 +623,22 @@ const STEPS = {
     return { tool: joined(parts), parts, cut: hole || f.op === 'cut' };
   },
   part(st, f) {
-    const { me, rest } = partOf(st, f), parts = copied(K.transform(me, seat(f)), f.pat, BED), all = joined(parts);
-    const shape = rest.length ? tidy(K.fuse(gather(rest), all)) : gather(solidsOf(all));
-    const mine = (t) => K.distanceBetween(t.face, me) < 0.01;
-    return { shape, parts, paint: [...st.paint.filter((t) => !mine(t)), ...carried(st.paint.filter(mine), spots(f, BED))], joins: solidsOf(shape).length < rest.length + solidsOf(all).length };
+    if (idle(f)) return { shape: st.shape, idle: true };
+    const own = partOf(st, f), { me, rest, i, k, mates } = own, parts = reposed(me, f), all = joined(parts), stay = staying(st, f, own), now = f.one || f.copy || f.flip;
+    // well clear of everything else there is nothing to work out
+    const clear = now && stay.every((s) => !touching(s, all)), shape = !stay.length ? gather(solidsOf(all)) : clear ? gather([...stay, ...solidsOf(all)]) : tidy(K.fuse(gather(stay), all));
+    let paint;
+    if (now) {
+      const go = carried(st.paint.filter((t) => wears(me, t)), spots(f, BED)); // a copy's textures are its own
+      paint = [...(f.copy || f.flip ? st.paint : st.paint.filter((t) => stay.some((s) => wears(s, t)))), ...(f.copy || f.flip ? go.map((t) => ({ ...t, id: `${f.id}:${t.id}` })) : go)];
+    } else { const mine = (t) => K.distanceBetween(t.face, me) < 0.01; paint = [...st.paint.filter((t) => !mine(t)), ...carried(st.paint.filter(mine), spots(f, BED))]; }
+    return { shape, parts, paint, i, k, mates, joins: solidsOf(shape).length < stay.length + solidsOf(all).length };
   },
   round(st, f) {
     if (!st.shape) throw new Oops("There's nothing to round yet.");
     let any = 0, used = f.r;
-    const out = solidsOf(st.shape).map((s) => {
+    const edges = [];
+    const out = solidsOf(st.shape).map((s, at) => {
       const es = K.getSubShapes(s, 'edge'), info = edgeInfo(s, es);
       const zmin = K.getBoundingBox(s).zmin;
       let pick = f.e === 'all' ? info.filter((e) => !e.smooth && !(f.keep && e.z1 < zmin + 0.01)).map((e) => e.i) : [...new Set(f.e.map((r) => findEdge(st, es, r)))].filter((i) => i >= 0);
@@ -504,10 +653,11 @@ const STEPS = {
       }
       if (!t) throw new Oops("That corner is too tricky to round. Try fewer edges, or round it before adding the next piece.");
       used = Math.min(used, r);
+      edges.push(...pick.map((i) => ({ e: es[i], r, i: at })));
       return t;
     });
     if (!any) throw new Oops('The edge for this step is gone.');
-    return { shape: gather(out), used };
+    return { shape: gather(out), used, edges };
   },
   hollow(st, f) {
     const g = findFace(st, f.f), all = solidsOf(st.shape);
@@ -516,7 +666,7 @@ const STEPS = {
     const [s, used] = end ? largest(f.w, (t) => K.cut(all[i], twistedCore(tw, t))) : largest(f.w, (t) => K.shell(all[i], [g.face], t, 1e-3), () => true);
     if (!s) throw new Oops("This shape couldn't be hollowed. Try hollowing it before rounding.");
     all[i] = solidsOf(s)[0] || s;
-    return { shape: gather(all), used };
+    return { shape: gather(all), used, at: i };
   },
   lid(st, f) {
     const g = findFace(st, f.f), outer = K.outerWire(g.face), inner = K.getSubShapes(g.face, 'wire').filter((w) => !K.isSame(w, outer));
@@ -547,10 +697,10 @@ const STEPS = {
 // ---------- replaying the steps ----------
 let states = []; // one per step done: { key, mark, shape, planes, err, used }
 function step(prev, f) {
-  const st = { shape: prev.shape, planes: new Map(prev.planes), paint: prev.paint, err: '', used: undefined, twist: null };
+  const st = { f, shape: prev.shape, planes: new Map(prev.planes), paint: prev.paint, err: '', used: undefined, twist: null };
   try {
-    const r = STEPS[f.t](prev, f);
-    if (r) {
+    const r = (st.r = STEPS[f.t](prev, f));
+    if (r && !r.idle) {
       if (r.tool || r.parts) {
         // each copy names its own sides, so names stay put when a pattern is added later
         (r.parts || [r.tool]).forEach((t, c) => K.getSubShapes(t, 'face').forEach((q, i) => { const g = planeOf(q); if (g) st.planes.set(`${f.id}.${c ? c + '_' : ''}${i}`, g); }));
@@ -573,11 +723,13 @@ function replay(feats) {
   let i = 0;
   const keys = feats.map((f) => JSON.stringify(f));
   while (i < states.length && i < keys.length && states[i].key === keys[i]) i++;
-  if (i < feats.length && i < states.length) { K.releaseSince(states[i].mark); states.length = i; }
+  if (i < feats.length && i < states.length) { const { mark } = states[i]; K.releaseSince(mark); states.length = i; for (const s of states) if (s.pcsAt >= mark) s.pcs = s.home = s.pcsAt = undefined; }
   for (; i < feats.length; i++) {
+    if (feats[i].one && i) piecesOf(states[i - 1]); // kept with the earlier steps, so moving the piece again doesn't work them out again
     const mark = K.checkpoint(), prev = states[i - 1] || { shape: null, planes: new Map(), paint: [] };
-    states.push({ ...step(prev, feats[i]), key: keys[i], mark });
+    states.push({ ...step(prev, feats[i]), i, key: keys[i], mark });
   }
+  feats.forEach((f, j) => { if (f.one && j) piecesOf(states[j - 1]); });
   return states[feats.length - 1] || { shape: null, planes: new Map(), paint: [] };
 }
 
@@ -625,13 +777,15 @@ function describe(st, dev = 0.06, ang = 0.22) {
 /** describe(), with the textures on. `skin` is what the finished surface looks like; picking still goes by the plain sides. */
 function finished(st, dev, ang, plain) {
   const m = describe(st, dev, ang);
+  if (m) m.tints = tints(st);
   if (!m || !st.paint.length) return { m, said: {} };
   const all = K.getSubShapes(st.shape, 'face'), { said, on, mesh } = textured(st, m, m.faces.map((f) => all[f.i]));
-  m.faces.forEach((f, i) => { if (on[i]) { f.tex = on[i]; f.up = Math.max(0, st.paint.find((t) => t.id === on[i]).d); } });
+  m.faces.forEach((f, i) => { if (on[i]) { const t = st.paint.find((q) => q.id === on[i]); f.tex = on[i]; f.up = Math.max(0, t.d); f.as = { k: t.k, d: t.d, size: t.size }; } });
   if (mesh) {
     const P = mesh.pos, b = (m.full = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity]);
     for (let i = 0; i < P.length; i++) { const k = i % 3; if (P[i] < b[k]) b[k] = P[i]; if (P[i] > b[k + 3]) b[k + 3] = P[i]; }
     m.skin = plain ? mesh : X.shaded(mesh);
+    if (!plain && m.pieces > 1) m.skin.of = X.owners(mesh, m);
   }
   return { m, said };
 }
@@ -650,7 +804,10 @@ function onNewPage(f, m) {
 }
 
 /** A step's pieces as they sit after it, one for each copy. */
-const ownParts = (st, f) => STEPS[f.t](st, f).parts;
+const ownParts = (st, f) => (f.t === 'part' ? reposed(partOf(st, f).me, f) : STEPS[f.t](st, f).parts);
+
+/** The build a step works on. Its pieces are worked out first if the step needs them, so that they outlast the call. */
+const ready = (feats, f) => { const st = replay(feats); if (f.one) piecesOf(st); return st; };
 
 export const api = {
   /** A ready-made shape on its own, to show while it is being moved. */
@@ -658,20 +815,40 @@ export const api = {
     const m = K.checkpoint();
     try { const q = K.meshShape(solidAt({ k, op, way }, d), { linearDeflection: 0.08, angularDeflection: 0.22 }); return { pos: q.positions.slice(), nor: q.normals.slice(), idx: q.indices.slice() }; } finally { K.releaseSince(m); }
   },
-  /** Which separate part a step means, counted the way the model's faces count them. */
-  part(feats, f) { const st = replay(feats), m = K.checkpoint(); try { return partOf(st, f).i; } catch { return -1; } finally { K.releaseSince(m); } },
-  /** Which ready-made shape is under a spot on the build? The latest one wins. `alone`: it is a whole part by itself. `again`: the last step moved this part. */
+  /** The part under a spot, or with `one` the single piece: its middle, its size along its own directions, and whether the last step already moved it. */
+  piece(feats, p, one) {
+    const st = replay(feats), P = piecesOf(st), m = K.checkpoint();
+    try {
+      const { i, k, me } = partOf(st, { at: p, one }), mine = one ? [P[k]] : P.filter((_, j) => st.home[j] === i), q0 = (mine.length === 1 && mine[0].q) || [0, 0, 0, 1];
+      const b = boxOf(K.transform(me, inv(qMat(q0)))), r = (v) => Math.round(v * 20) / 20, last = feats[feats.length - 1];
+      return { c: app(qMat(q0), [0, 1, 2].map((j) => (b[j] + b[j + 3]) / 2)), d0: { w: r(b[3] - b[0]), d: r(b[4] - b[1]), h: r(b[5] - b[2]) }, q0, many: mine.length, pieces: P.length, again: last?.t === 'part' && !!last.one === !!one && mine.every((q) => q.by === last.id), edge: [0, 1, 2, 3, 4, 5].map((j) => (j < 3 ? Math.min : Math.max)(...[0, 1, 2, 3, 4, 5, 6, 7].map((n) => app(qMat(q0), [b[n & 1 ? 3 : 0], b[n & 2 ? 4 : 1], b[n & 4 ? 5 : 2]])[j % 3]))) };
+    } catch (e) { return { err: e.message }; } finally { K.releaseSince(m); }
+  },
+  /** What a part step picks up, and the build it leaves behind, each ready to show. */
+  lift(feats, f) {
+    const st = ready(feats, f), old = tints(st), m = K.checkpoint();
+    try {
+      const own = partOf(st, f), stay = staying(st, f, own), was = solidsOf(st.shape), worn = (l) => st.paint.filter((t) => l.some((s) => wears(s, t)));
+      const some = (l) => l.length && finished({ shape: gather(l), planes: st.planes, paint: worn(l), tint: l.map((s) => old[Math.max(0, was.findIndex((w) => touching(w, s)))] ?? 0) }).m;
+      const t = some([own.me]), s = t.skin, b = f.q0 && boxOf(K.transform(own.me, inv(qMat(f.q0)))), r = (v) => Math.round(v * 20) / 20;
+      let fresh = 0; while (old.includes(fresh)) fresh++;
+      return { tool: { pos: s ? s.pos : t.pos, nor: s ? s.nor : t.nor, idx: s ? Uint32Array.from({ length: s.pos.length / 3 }, (_, i) => i) : t.idx }, tint: f.copy || f.flip ? fresh : old[own.i], base: some(stay) || null, d0: b && { w: r(b[3] - b[0]), d: r(b[4] - b[1]), h: r(b[5] - b[2]) } };
+    } catch (e) { return { err: e.message }; } finally { K.releaseSince(m); }
+  },
+  /** Which ready-made shape is under a spot on the build? The latest one wins. `alone`: it is a whole part by itself. `again`: the last step moved this part.
+   * A copy is no longer the shape it came from, and a shape that has been copied (`shared`) can't change without its copies. */
   owner(feats, p) {
     const st = replay(feats), m = K.checkpoint();
-    let again = false;
+    let again = false, shared = false;
     try {
       for (let i = feats.length - 1; i >= 0; i--) {
-        if (feats[i].t === 'part' && !states[i].err) { // it was carried here: look for it where it came from
-          const w = spots(feats[i], BED).find((q, c) => away(STEPS.part(before(i), feats[i]).parts[c], p) < 0.05);
+        if (feats[i].t === 'part' && !states[i].err && !states[i].r.idle) { // it was carried here: look for it where it came from
+          const own = partOf(before(i), feats[i]), { parts } = states[i].r, w = spots(feats[i], BED).find((q, c) => away(parts[c], p) < 0.05);
+          if (feats[i].copy || feats[i].flip) { if (w) return { id: null, again: i === feats.length - 1, alone: false }; if (away(own.me, p) < 0.05) shared = true; continue; }
           if (w) { p = app(inv(w), p); if (i === feats.length - 1) again = true; }
         } else if (feats[i].t === 'solid' && !states[i].err) try {
           const t = STEPS.solid(before(i), feats[i]);
-          if (away(t.tool, p) < 0.05) { const v = bulk(t.parts[0]); return { id: feats[i].id, again, alone: !t.cut && solidsOf(st.shape).some((q) => Math.abs(bulk(q) - v) < v * 0.002) }; }
+          if (away(t.tool, p) < 0.05) { const v = bulk(t.parts[0]); return { id: feats[i].id, shared, again, alone: !t.cut && solidsOf(st.shape).some((q) => Math.abs(bulk(q) - v) < v * 0.002) }; }
         } catch { /* not this one */ }
       }
       return { id: null, again, alone: false };
@@ -679,13 +856,13 @@ export const api = {
   },
   /** Let a shape fall towards its page until it touches something. `low` is its lowest spot when it isn't lifted. Returns the lift. */
   drop(feats, f, low) {
-    const st = replay(feats), m = K.checkpoint();
+    const st = ready(feats, f), m = K.checkpoint();
     try {
       const page = pageFor(st, f.on), n = page.frame.n, up = n[2] > 0.999, floor = up ? -(page.frame.o[2] + low) : -low;
       if (!st.shape) return { z: floor };
-      const flat = { ...f, z: 0, pat: null }, part = f.t === 'part' && partOf(st, f), base = part ? part.rest.length && gather(part.rest) : st.shape;
+      const flat = { ...f, z: 0, pat: null }, part = f.t === 'part' && partOf(st, f), stay = part && staying(st, f, part), base = part ? stay.length && gather(stay) : st.shape;
       if (!base) return { z: floor };
-      const s = part ? K.transform(part.me, seat(flat)) : STEPS.solid(st, flat).tool, gap = (z) => K.distanceBetween(K.translate(s, ...n.map((v) => v * z)), base);
+      const s = part ? reposed(part.me, flat)[0] : STEPS.solid(st, flat).tool, gap = (z) => K.distanceBetween(K.translate(s, ...n.map((v) => v * z)), base);
       let z = f.z || 0;
       if (gap(z) < 0.004) { const b = K.getBoundingBox(base); z = Math.max(...[0, 1, 2, 3, 4, 5, 6, 7].map((k) => dot(n, [k & 1 ? b.xmax : b.xmin, k & 2 ? b.ymax : b.ymin, k & 4 ? b.zmax : b.zmin]))) - dot(n, page.frame.o) - low + 1; }
       for (let i = 0; i < 80; i++) {
@@ -718,7 +895,9 @@ export const api = {
           if (g.t === 'part') {
             const q = mover(g.at, []);
             if (!q) return g;
-            const to = { ...g, at: app(q.M, g.at), c: app(q.M, g.c) }, a = spots(g, BED), b = spots(to, BED);
+            const to = { ...g, at: app(q.M, g.at), c: app(q.M, g.c) };
+            if (g.copy) { to.u += g.c[0] - to.c[0]; to.v += g.c[1] - to.c[1]; to.z = (g.z || 0) + g.c[2] - to.c[2]; } // a copy stays where she put it
+            const a = spots(g, BED), b = spots(to, BED);
             ownParts(st, g).forEach((shape, c) => movers.push({ id: g.id, shape, M: mul(b[c], mul(q.M, inv(a[c]))) }));
             return to;
           }
@@ -750,7 +929,7 @@ export const api = {
     const st = replay(feats);
     const mark = K.checkpoint(), { m: model, said } = finished(st);
     K.releaseSince(mark);
-    return { model, steps: states.slice(0, feats.length).map((q, i) => ({ err: q.err || said[feats[i].id]?.err || '', used: q.used ?? said[feats[i].id]?.used, joins: q.joins })) };
+    return { model, steps: states.slice(0, feats.length).map((q, i) => ({ err: q.err || said[feats[i].id]?.err || '', used: q.used ?? said[feats[i].id]?.used, joins: q.joins, parted: q.r?.mates > 0 && !feats[i].copy && !feats[i].flip })) };
   },
   /** The page for a drawing made after `feats`, with the outline of the face it lies on. */
   page(feats, on) {
