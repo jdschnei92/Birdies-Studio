@@ -291,6 +291,29 @@ export function owners({ pos, idx }, m) {
   return Uint16Array.from(idx, (i) => won.get(top(rep[i])) ?? 0);
 }
 
+/** Whose color each corner of a textured mesh gets, where the plain mesh `ref` (three corners a triangle) says so inside some boxes: that of the nearest plain triangle. */
+export function recolored({ pos, of }, ref, boxes) {
+  const out = of ? Uint16Array.from(of) : new Uint16Array(pos.length / 3), R = ref.pos, S = 3, G = 1.3, cells = new Map(), in1 = (p) => boxes.some((b) => p.every((v, j) => v > b[j] - G && v < b[j + 3] + G));
+  const tri = Array.from({ length: R.length / 9 }, (_, t) => { const c = [0, 3, 6].map((j) => [R[t * 9 + j], R[t * 9 + j + 1], R[t * 9 + j + 2]]); return { c, h: ref.of[t * 3], lo: [0, 1, 2].map((j) => Math.min(c[0][j], c[1][j], c[2][j]) - G), hi: [0, 1, 2].map((j) => Math.max(c[0][j], c[1][j], c[2][j]) + G) }; });
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]], dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const far = (p, [a, b, c]) => { // squared distance to a triangle
+    const u = sub(b, a), v = sub(c, a), w = sub(p, a), uu = dot(u, u), uv = dot(u, v), vv = dot(v, v), wu = dot(w, u), wv = dot(w, v), D = uu * vv - uv * uv;
+    if (D > 1e-12) { const s = (vv * wu - uv * wv) / D, t = (uu * wv - uv * wu) / D; if (s >= 0 && t >= 0 && s + t <= 1) { const q = [0, 1, 2].map((j) => w[j] - s * u[j] - t * v[j]); return dot(q, q); } }
+    return Math.min(...[[a, b], [b, c], [c, a]].map(([x, y]) => { const e = sub(y, x), z = sub(p, x), k = Math.max(0, Math.min(1, dot(z, e) / (dot(e, e) || 1))), q = [0, 1, 2].map((j) => z[j] - k * e[j]); return dot(q, q); }));
+  };
+  for (let t = 0; t < pos.length; t += 9) {
+    const p = [0, 1, 2].map((j) => (pos[t + j] + pos[t + 3 + j] + pos[t + 6 + j]) / 3);
+    if (!in1(p)) continue;
+    const k = p.map((v) => Math.floor(v / S)), key = k.join();
+    let l = cells.get(key);
+    if (!l) cells.set(key, (l = tri.filter((q) => k.every((v, j) => q.lo[j] <= (v + 1) * S && q.hi[j] >= v * S))));
+    let best = Infinity, h = -1;
+    for (const q of l) { const d = far(p, q.c); if (d < best) { best = d; h = q.h; } }
+    if (h >= 0) out.fill(h, t / 3, t / 3 + 3);
+  }
+  return out;
+}
+
 /** What lies round one face of a mesh: the faces across its outline, and how thick the build is behind it. */
 export function neighbours(m) {
   const ids = new Map(), P = m.pos, of = new Uint32Array(P.length / 3), key = (i) => `${Math.round(P[i * 3] * 2e3)},${Math.round(P[i * 3 + 1] * 2e3)},${Math.round(P[i * 3 + 2] * 2e3)}`;

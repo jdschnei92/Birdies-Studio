@@ -36,7 +36,7 @@
 #over .ring{fill:none;stroke-width:3}#over .ring.f{stroke-width:5.500;stroke-linecap:round}
 #over .cage{fill:none;stroke:var(--ink);stroke-width:1.500;stroke-dasharray:4 5;stroke-opacity:.6}
 #over .mir{fill:none;stroke:#ff4f70;stroke-width:2.500;stroke-dasharray:9 7}
-#over .guide{fill:none;stroke:#e83fa3;stroke-width:2.500}
+.guide{fill:none;stroke:#0c9a55;stroke-width:3}.level{fill:none;stroke:#0c9a55;stroke-width:6;stroke-linecap:round}.labb.lv{fill:#0c7a45}
 #over .sk{fill:#2450d838;stroke:var(--blue);stroke-width:2;fill-rule:evenodd}
 #over .sk.line{fill:none;stroke-dasharray:5 5}
 #cv{z-index:1}
