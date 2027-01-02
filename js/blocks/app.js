@@ -415,6 +415,7 @@ function lights() {
   if (!S3) return;
   const of = (m, k) => m.faces.flatMap((f, i) => (f.s === k ? [i] : [])), f = act && F();
   if (f?.t === 'part' && !f.flip && !f.one && act.pieces?.length > 1 && act.mate !== undefined && mode === 'move') S3.lightFaces(act.base, of(act.base, act.mate));
+  else if (sel?.bare) S3.lightFaces(null, []);
   else if (sel?.l && sel.k !== 'edge' && cur && !sk) S3.lightFaces(cur, [...new Set(sel.l.flatMap((q) => (q.k === 'face' ? [q.i] : of(cur, q.s))))]);
   else if (sel?.k === 'part' && cur) S3.lightFaces(cur, of(cur, sel.s));
   else S3.lightFace(cur, sel?.k === 'face' && !sk && sel.i < (cur?.faces.length || 0) ? sel.i : -1);
@@ -620,11 +621,14 @@ function dyes(on, now, own, set) {
     on.dyes ? h('div', { class: 'dots' }, COLORS.map(dot), h('label', { class: `dot any${COLORS.includes(now) ? '' : ' on'}`, title: 'Any color' }, any), own ? h('button', { class: 'alt auto', onclick: () => set('') }, 'Automatic') : null) : null);
 }
 const dyePanel = (f) => (f.t !== 'part' || act.mix || !act.who?.length ? null : dyes(act, handHue(f), inHand(f).some(({ k }) => dyed(k)), dye));
-/** The same for a separate part of which a side is picked. */
-function dyeSide() {
-  const i = cur.faces[sel.i].s, k = cur.keys?.[i];
-  if (!k || cur.pieces < 2) return null;
-  return dyes(sel, hue(cur.tints[i], k), !!dyed(k), (c) => { (P.hues ||= {})[k.key] = c; S3.color(hue); commit(); picture(); panel(); });
+/** The same right where sides are picked: for the piece that each of them belongs to. */
+function dyeSides() {
+  const of = (q) => { const n = newAt(q.i, q.p); return n < 0 ? cur.faces[q.i].s : n; }, l = [...new Set((sel.l || [sel]).map(of))].filter((i) => cur.keys?.[i]);
+  if (!l.length) return null;
+  return dyes(sel, hue(cur.tints[l[0]], cur.keys[l[0]]), l.some((i) => dyed(cur.keys[i])), (c) => {
+    for (const i of l) (P.hues ||= {})[cur.keys[i].key] = c;
+    sel.bare = true; lights(); S3.color(hue); commit(); picture(); panel(); // the picked side is no longer lit up, so that the color shows as it is
+  });
 }
 /** Put the build without this shape on screen, and let the shape itself follow the pointer. */
 function holdOn() { if (gz.on) return; gz.on = true; S3.setModel(act.base); S3.lightFace(null, -1); $('over').classList.add('held'); }
@@ -1590,7 +1594,7 @@ function selPanel() {
     const n = sel.l.length, clear = btn('close', 'Let go of all', letAllGo, 'big alt'), tip = note('Tap one again to leave it out.');
     if (sel.k === 'edge') return [head(`${n} edges`), btn('roundE', 'Round them', () => roundAll(), 'big'), btn('bevel', 'Slice them flat', () => roundAll(true), 'big alt'), clear, tip];
     const { at, one } = partsOf(), many = Array.isArray(at[0]);
-    return [head(`${n} sides`), sel.l.every((q) => q.ref) && btn('pull', 'Push or pull them', pullAll, 'big'), btn('part', many ? `Move or size these ${at.length} ${one ? 'pieces' : 'parts'}` : one ? 'Whole piece' : 'Move this whole part', () => pickPart(at, one), 'big alt'),
+    return [head(`${n} sides`), sel.l.every((q) => q.ref) && btn('pull', 'Push or pull them', pullAll, 'big'), btn('part', many ? `Move or size these ${at.length} ${one ? 'pieces' : 'parts'}` : one ? 'Whole piece' : 'Move this whole part', () => pickPart(at, one), 'big alt'), dyeSides(),
       h('div', { class: 'pairs' }, btn('copy', 'Copy', () => copyPart(at, one), 'big alt'), btn('mirror', 'Mirror', () => mirrorPart(at, one), 'big alt')), clear, tip];
   }
   if (sel.k === 'edge') return [head('This edge'), btn('roundE', 'Round it', () => addStep({ t: 'round', e: [sel.ref], r: 3 }).then(commit), 'big'), btn('bevel', 'Slice it flat', () => addStep({ t: 'round', e: [sel.ref], r: 3, bevel: true }).then(commit), 'big alt')];
@@ -1599,10 +1603,10 @@ function selPanel() {
   const whole = mixed && btn('piece', 'Whole piece', () => pickPart(sel.p, true), 'big alt');
   if (own && !sel.own.shared) mine.push(btn('mv', `Move, turn or size the ${name}`, grab('move'), 'big alt'));
   if (!sel.own?.alone || sel.own.shared) mine.push(btn('part', cur.pieces > 1 ? 'Move this whole part' : 'Move the whole build', () => pickPart(sel.p, false), 'big alt'));
-  if (!mixed) mine.push(dyeSide(), h('div', { class: 'pairs' }, btn('copy', 'Copy', () => copyPart(sel.p, false), 'big alt'), btn('mirror', 'Mirror', () => mirrorPart(sel.p, false, sel.ref?.n), 'big alt')));
+  if (!mixed) mine.push(h('div', { class: 'pairs' }, btn('copy', 'Copy', () => copyPart(sel.p, false), 'big alt'), btn('mirror', 'Mirror', () => mirrorPart(sel.p, false, sel.ref?.n), 'big alt')));
   const has = cur.faces[sel.i]?.tex, skin = btn('texture', has ? 'Change the texture' : 'Add a texture', () => textureOn(sel.i, sel.p), 'big alt');
-  if (sel.k === 'part') return [head(own ? (HOLE[own.k] || SOLID[own.k])[0] : 'This part'), whole, ...mine, note('This side is curved. You can add a shape to it. To draw over it, use a tilted page from More tools.'), skin, btn('solid', 'Add a shape here', solidShelf, 'big alt')];
-  return [head('This side'), btn('draw', 'Draw on it', () => startDraw(r), 'big'), whole, btn('text', 'Write on it', () => startDraw(r, 'text'), 'big alt'), btn('pull', 'Push or pull it', () => addStep({ t: 'face', f: r, h: 5 }).then(commit), 'big alt'), btn('dome', 'Dome it', () => addStep({ t: 'dome', f: r, h: 5 }).then(commit), 'big alt'), skin, btn('solid', 'Add a shape here', solidShelf, 'big alt'), btn('hollow', 'Hollow out from here', () => addStep({ t: 'hollow', f: r, w: 2 }).then(commit), 'big alt'), ...mine, note('Or drag the yellow arrow.')];
+  if (sel.k === 'part') return [head(own ? (HOLE[own.k] || SOLID[own.k])[0] : 'This part'), whole, dyeSides(), ...mine, note('This side is curved. You can add a shape to it. To draw over it, use a tilted page from More tools.'), skin, btn('solid', 'Add a shape here', solidShelf, 'big alt')];
+  return [head('This side'), btn('draw', 'Draw on it', () => startDraw(r), 'big'), whole, dyeSides(), btn('text', 'Write on it', () => startDraw(r, 'text'), 'big alt'), btn('pull', 'Push or pull it', () => addStep({ t: 'face', f: r, h: 5 }).then(commit), 'big alt'), btn('dome', 'Dome it', () => addStep({ t: 'dome', f: r, h: 5 }).then(commit), 'big alt'), skin, btn('solid', 'Add a shape here', solidShelf, 'big alt'), btn('hollow', 'Hollow out from here', () => addStep({ t: 'hollow', f: r, w: 2 }).then(commit), 'big alt'), ...mine, note('Or drag the yellow arrow.')];
 }
 function boardPanel() {
   const set = (k) => (v) => { bd[k] = v; boardFrame(); }, o = { end: () => {} };
