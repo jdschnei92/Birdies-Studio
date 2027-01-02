@@ -2,7 +2,7 @@
 // Each little tile is a real solid. Tiles are laid out flat in millimetres (s along, t up, h out of the side),
 // trimmed to the side's outline, bent onto its surface, and joined to or cut from the build by Manifold.
 import { CS, M, MeshT, T, initKernel, scoped } from '../kernel.js';
-import { cross, dot, unit } from './place.js';
+import { cross, dot, frameOf, unit } from './place.js';
 
 export { initKernel, scoped };
 export const DEEPEST = 1; // mm either way: enough to see, little enough to print cleanly
@@ -276,6 +276,86 @@ export function shaded({ pos, idx }) {
     P.set([pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]], c * 3); Q.set([x / l, y / l, z / l], c * 3);
   }
   return { pos: P, nor: Q };
+}
+
+/** Which separate part of the plain mesh `m` each corner of a textured mesh belongs to, spread out like shaded() does it. */
+export function owners({ pos, idx }, m) {
+  const key = (P, i) => `${Math.round(P[i * 3] * 500)},${Math.round(P[i * 3 + 1] * 500)},${Math.round(P[i * 3 + 2] * 500)}`, known = new Map();
+  for (const f of m.faces) for (let i = f.a; i < f.a + f.n; i++) known.set(key(m.pos, m.idx[i]), f.s);
+  const n = pos.length / 3, ids = new Map(), rep = new Uint32Array(n), up = Uint32Array.from({ length: n }, (_, i) => i), top = (i) => { while (up[i] !== i) i = up[i] = up[up[i]]; return i; };
+  for (let i = 0; i < n; i++) { const k = key(pos, i); if (!ids.has(k)) ids.set(k, i); rep[i] = ids.get(k); }
+  for (let t = 0; t < idx.length; t += 3) { const a = top(rep[idx[t]]); up[top(rep[idx[t + 1]])] = a; up[top(rep[idx[t + 2]])] = a; }
+  const votes = new Map(); // corners the texture left alone say which part they are on
+  for (let i = 0; i < n; i++) { const s = known.get(key(pos, i)); if (s === undefined) continue; const g = top(rep[i]), v = votes.get(g) || votes.set(g, []).get(g); v[s] = (v[s] || 0) + 1; }
+  const won = new Map([...votes].map(([g, v]) => [g, v.reduce((b, c, s) => (c > (v[b] || 0) ? s : b), 0)]));
+  return Uint16Array.from(idx, (i) => won.get(top(rep[i])) ?? 0);
+}
+
+/** Whose color each corner of a textured mesh gets, where the plain mesh `ref` (three corners a triangle) says so inside some boxes: that of the nearest plain triangle. */
+export function recolored({ pos, of }, ref, boxes) {
+  const out = of ? Uint16Array.from(of) : new Uint16Array(pos.length / 3), R = ref.pos, S = 3, G = 1.3, cells = new Map(), in1 = (p) => boxes.some((b) => p.every((v, j) => v > b[j] - G && v < b[j + 3] + G));
+  const tri = Array.from({ length: R.length / 9 }, (_, t) => { const c = [0, 3, 6].map((j) => [R[t * 9 + j], R[t * 9 + j + 1], R[t * 9 + j + 2]]); return { c, h: ref.of[t * 3], lo: [0, 1, 2].map((j) => Math.min(c[0][j], c[1][j], c[2][j]) - G), hi: [0, 1, 2].map((j) => Math.max(c[0][j], c[1][j], c[2][j]) + G) }; });
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]], dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const far = (p, [a, b, c]) => { // squared distance to a triangle
+    const u = sub(b, a), v = sub(c, a), w = sub(p, a), uu = dot(u, u), uv = dot(u, v), vv = dot(v, v), wu = dot(w, u), wv = dot(w, v), D = uu * vv - uv * uv;
+    if (D > 1e-12) { const s = (vv * wu - uv * wv) / D, t = (uu * wv - uv * wu) / D; if (s >= 0 && t >= 0 && s + t <= 1) { const q = [0, 1, 2].map((j) => w[j] - s * u[j] - t * v[j]); return dot(q, q); } }
+    return Math.min(...[[a, b], [b, c], [c, a]].map(([x, y]) => { const e = sub(y, x), z = sub(p, x), k = Math.max(0, Math.min(1, dot(z, e) / (dot(e, e) || 1))), q = [0, 1, 2].map((j) => z[j] - k * e[j]); return dot(q, q); }));
+  };
+  for (let t = 0; t < pos.length; t += 9) {
+    const p = [0, 1, 2].map((j) => (pos[t + j] + pos[t + 3 + j] + pos[t + 6 + j]) / 3);
+    if (!in1(p)) continue;
+    const k = p.map((v) => Math.floor(v / S)), key = k.join();
+    let l = cells.get(key);
+    if (!l) cells.set(key, (l = tri.filter((q) => k.every((v, j) => q.lo[j] <= (v + 1) * S && q.hi[j] >= v * S))));
+    let best = Infinity, h = -1;
+    for (const q of l) { const d = far(p, q.c); if (d < best) { best = d; h = q.h; } }
+    if (h >= 0) out.fill(h, t / 3, t / 3 + 3);
+  }
+  return out;
+}
+
+/** How many of these spots lie on any of these meshes. */
+export function beside(spots, meshes, near) {
+  let n = 0;
+  const sub = (P, a, b) => [P[a] - P[b], P[a + 1] - P[b + 1], P[a + 2] - P[b + 2]];
+  for (const p of spots) {
+    search: for (const { positions: P, indices: I } of meshes) for (let i = 0; i < I.length; i += 3) {
+      const a = I[i] * 3, b = I[i + 1] * 3, c = I[i + 2] * 3;
+      if ([0, 1, 2].some((j) => p[j] < Math.min(P[a + j], P[b + j], P[c + j]) - near || p[j] > Math.max(P[a + j], P[b + j], P[c + j]) + near)) continue;
+      const u = sub(P, b, a), v = sub(P, c, a), w = [p[0] - P[a], p[1] - P[a + 1], p[2] - P[a + 2]], uu = dot(u, u), uv = dot(u, v), vv = dot(v, v), wu = dot(w, u), wv = dot(w, v), D = uu * vv - uv * uv;
+      if (D < 1e-12) continue;
+      const s = (vv * wu - uv * wv) / D, t = (uu * wv - uv * wu) / D, e = 0.05;
+      if (s < -e || t < -e || s + t > 1 + e) continue;
+      const q = [0, 1, 2].map((j) => w[j] - s * u[j] - t * v[j]);
+      if (dot(q, q) < near * near) { n++; break search; }
+    }
+  }
+  return n;
+}
+/** Some triangles of a flat side, as an area on its page. */
+export function flatArea(g, pos, idx, a, n) {
+  const f = frameOf(g.n, g.d), l = [];
+  for (let i = a; i < a + n; i += 3) {
+    const t = [0, 1, 2].map((k) => { const p = [0, 1, 2].map((j) => pos[idx[i + k] * 3 + j] - f.o[j]); return [dot(p, f.x), dot(p, f.y)]; });
+    if ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1]) < 0) t.reverse();
+    l.push(t);
+  }
+  return T(new CS(l, 'NonZero'));
+}
+/** What an area has in common with some others, and what is left of it. Hairlines along a shared outline don't count. */
+export function shared(area, others) {
+  const real = (c) => !T(c.offset(-0.08, 'Miter', 2)).isEmpty(), all = T(T(CS.union(others)).offset(0.01, 'Miter', 2)), both = T(area.intersect(all)), rest = T(area.subtract(all));
+  return real(both) ? { both, rest: real(rest) ? rest : null } : null;
+}
+/** The triangles of an area on a flat side, back where they belong. */
+export function standing(g, c) {
+  const f = frameOf(g.n, g.d), s = T(c.extrude(1)).getMesh(), P = s.vertProperties, n = s.numProp, positions = [], normals = [], indices = [];
+  for (let i = 0; i < s.triVerts.length; i += 3) {
+    const t = [0, 1, 2].map((k) => s.triVerts[i + k] * n);
+    if (!t.every((v) => P[v + 2] > 0.5)) continue;
+    for (const v of t) { indices.push(indices.length); for (let j = 0; j < 3; j++) { positions.push(f.o[j] + f.x[j] * P[v] + f.y[j] * P[v + 1]); normals.push(g.n[j]); } }
+  }
+  return { positions, normals, indices };
 }
 
 /** What lies round one face of a mesh: the faces across its outline, and how thick the build is behind it. */
