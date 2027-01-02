@@ -397,6 +397,10 @@ function piecesAfter(prev, st) {
     return [...(f.copy || f.flip ? P : P.filter((p) => !me.includes(p))), ...put];
   }
   if (f.t === 'mirror') { const g = findFace(prev, f.f), n = V(g.n), o = V(g.n.map((v) => v * g.d)); return P.flatMap((p) => { const m = K.mirror(p.s, o, n); return touching(p.s, m) ? split(p, tidy(K.fuse(p.s, m))) : [p, { id: `${p.id}~${f.id}`, s: m, ...(p.apart && { apart: `${p.apart}~${f.id}` }) }]; }); }
+  if (f.t === 'join') { // the biggest piece that has no color of its own takes the others in
+    const me = r.ks.map((k) => P[k]), host = [...me].sort((a, b) => !!a.apart - !!b.apart || bulk(b.s) - bulk(a.s))[0], s = tidy(joined(me.map((p) => p.s)));
+    return P.flatMap((p) => (p === host ? split({ ...p, by: undefined }, s) : me.includes(p) ? [] : [p]));
+  }
   if (f.t === 'lid') return P; // the lid itself is found as a new solid
   const now = solidsOf(st.shape), members = (i) => P.filter((_, j) => prev.home[j] === i), old = solidsOf(prev?.shape);
   if (f.t === 'hollow' || f.t === 'round') return now.length !== old.length ? [] : old.flatMap((_, i) => {
@@ -735,6 +739,17 @@ const STEPS = {
     } else { const on = (g) => (t) => K.distanceBetween(t.face, g.s) < 0.01; paint = [...st.paint.filter((t) => !own.group.some((g) => on(g)(t))), ...own.group.flatMap((g) => carried(st.paint.filter(on(g)), spots(g.f, BED)))]; }
     return { shape, parts, paint, i, k, is: own.is, ks: own.ks, fs: own.group.map((g) => g.f), ends: own.group.length > 1 ? own.group.map((g) => cornerOf(reposed(g.s, g.f)[0])) : [], mates, joins: solidsOf(shape).length < stay.length + solidsOf(all).length };
   },
+  /** Pieces that touch become one piece. The build itself stays as it is. With one spot, the piece there joins all that it touches. */
+  join(st, f) {
+    const P = piecesOf(st), ks = [];
+    for (const p of f.at) { const v = K.makeVertex(...p), d = P.map((q) => K.distanceBetween(v, q.s)), k = d.reduce((a, x, j) => (x < d[a] + 1e-3 ? j : a), 0); if (P.length && !ks.includes(k)) ks.push(k); }
+    if (ks.length === 1) P.forEach((q, j) => { if (j !== ks[0] && touching(q.s, P[ks[0]].s)) ks.push(j); });
+    if (ks.length < 2) throw new Oops("This piece doesn't touch anything yet. Slide it against another piece, then join them.");
+    const got = [ks[0]];
+    for (const a of got) for (const b of ks) if (!got.includes(b) && touching(P[a].s, P[b].s)) got.push(b);
+    if (got.length < ks.length) throw new Oops("These pieces don't all touch. Slide them together, then join them.");
+    return { shape: st.shape, ks };
+  },
   round(st, f) {
     if (!st.shape) throw new Oops("There's nothing to round yet.");
     let any = 0, used = f.r;
@@ -1067,6 +1082,7 @@ export const api = {
             ownParts(st, g).forEach((shape, c) => movers.push({ id: g.id, shape, M: mul(b[c], mul(q.M, inv(a[c]))) }));
             return to;
           }
+          if (g.t === 'join') return { ...g, at: g.at.map((p) => { const q = mover(p, []); return q ? app(q.M, p) : p; }) };
           if (g.t === 'round') {
             if (g.e === 'all') return g;
             return { ...g, e: g.e.map((r) => { const p = follow(r.p, r.k, st.planes), q = mover(p, r.k || []); return q ? { ...r, p: app(q.M, p) } : r; }) };

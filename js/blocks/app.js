@@ -190,8 +190,8 @@ const resultOf = (id) => results.find((r) => r.id === id) || {};
 function update() { panel(); tools(); story(); lights(); return build(); }
 
 // ---------- steps ----------
-const NAMES = { draw: 'Drawing', face: 'Push or pull', dome: 'Dome', solid: 'Shape', part: 'Moved part', round: 'Round', hollow: 'Hollow', lid: 'Lid', mirror: 'Mirror', texture: 'Texture' };
-const ICONS = { draw: 'draw', face: 'pull', dome: 'dome', solid: 'solid', part: 'part', round: 'roundE', hollow: 'hollow', lid: 'lid', mirror: 'mirror', texture: 'texture' };
+const NAMES = { draw: 'Drawing', face: 'Push or pull', dome: 'Dome', solid: 'Shape', part: 'Moved part', round: 'Round', hollow: 'Hollow', lid: 'Lid', mirror: 'Mirror', texture: 'Texture', join: 'Joined pieces' };
+const ICONS = { draw: 'draw', face: 'pull', dome: 'dome', solid: 'solid', part: 'part', round: 'roundE', hollow: 'hollow', lid: 'lid', mirror: 'mirror', texture: 'texture', join: 'join' };
 /** Is this tap meant to pick one more? */
 const more = (e) => several || e.ctrlKey || e.metaKey || e.shiftKey;
 const kindOf = (f) => (f.t !== 'part' ? NAMES[f.t] : f.of ? `${f.of.length} ${f.one ? 'pieces' : 'parts'}${f.flip ? ', mirrored' : f.copy ? ', copied' : ''}` : f.flip ? 'Mirrored copy' : f.copy ? 'Copy' : f.one ? 'Moved piece' : 'Moved part');
@@ -666,6 +666,17 @@ async function splitOff() {
   await build(); commit();
   return pickPart(p, true);
 }
+/** The pieces in hand become one piece. A single one joins everything it touches. */
+async function joinPieces(at) {
+  await finish(true);
+  const s = { id: uid(), t: 'join', one: true, at };
+  P.feats.push(s);
+  await build();
+  const { err } = resultOf(s.id);
+  if (err) P.feats = P.feats.filter((q) => q !== s); else { (P.th ||= {})[s.id] = S3.shot(108, true); commit(); }
+  await update(); notes();
+  toast(err || 'Joined into one piece.');
+}
 /** The switch is on: every tap picks a piece, and a tap beside the build puts it down. */
 async function tapPiece(e, add) {
   const q = S3.face(e), f = act && F();
@@ -937,6 +948,7 @@ function movePanel(f) {
   out.push(h('div', { class: 'modes' }, options('', m, [['move', 'Move', 'mv'], ...(f.of ? [] : [['turn', 'Turn', 'turn']]), ...(part && !f.d && !f.of ? [] : [['size', 'Size', 'size']])], (k) => { mode = k; panel(); lights(); })));
   if (part && act.bit) out.push(act.bit.late || !idle(f) ? note('The bit you tapped was moved or copied together with the rest. Undo that first if you want to split it off.') : h('div', { class: 'f' }, btn('piece', 'Split off just this bit', splitOff, 'big'), note('The bit you tapped gets its own color. Then you can move, copy or mirror it by itself.')));
   if (part || (f.on === 'bed' && !hole && f.op !== 'cut')) out.push(h('div', { class: 'pairs' }, btn('copy', 'Copy', onward(f, copyPart), 'big alt'), btn('mirror', 'Mirror', onward(f, mirrorPart), 'big alt')));
+  if (part && f.one && !f.flip && !f.copy && (f.of || cur?.tints.length > 1)) out.push(btn('join', f.of ? 'Join into one piece' : 'Join to what it touches', onward(f, (p) => joinPieces(f.of ? p : [p])), 'big alt'));
   const fall = () => { const id = act.id; engine.call('drop', before(), f, sizes(f).b[2]).then((r) => { if (act?.id !== id) return; if (r.err) return toast(r.err); if (Math.abs(r.z - (f.z || 0)) < 0.01) return toast('It is already resting.'); change((q) => { q.z = r.z; }); }); };
   const drop = !hole && f.op !== 'cut' && btn('drop', 'Drop it', fall, 'big alt');
   if (m === 'move') {
@@ -1594,6 +1606,7 @@ function stepPanel() {
   }
   if (f.t === 'hollow') out.push(slider('Wall thickness', f.w, 0.8, 10, 0.2, live((v) => { f.w = v; })));
   if (f.t === 'lid') out.push(slider('Lid thickness', f.h, 1, 12, 0.5, live((v) => { f.h = v; })), slider('Rim that goes inside', f.lip, 1, 20, 0.5, live((v) => { f.lip = v; })), slider('Wiggle room', f.gap, 0, 1, 0.05, live((v) => { f.gap = v; })), options('Lay it down', f.up ? 'u' : 'd', [['d', 'Inside up'], ['u', 'Top up']], pick((v) => { f.up = v === 'u' || undefined; })), note(f.up ? 'Good for drawing on the top. Turn supports on in Bambu Studio to print it this way.' : 'Prints best this way. More wiggle room makes a looser lid.'));
+  if (f.t === 'join') out.push(note('These pieces count as one from here on. Delete this step to have them apart again.'));
   if (f.t === 'mirror') out.push(note('Everything so far is copied across that side.'));
   return [head(name, () => finish()), h('p', { id: 'say', class: 'warn', hidden: !r.err }, r.err || ''), ...out, idle(f) ? null : btn('trash', f.t === 'texture' ? 'Take the texture off' : f.t === 'part' && !f.copy && !f.flip ? 'Put it back' : act.fresh ? 'Take it away' : 'Delete this step', f.over ? () => { f.d = 0; commit(); finish(); } : removeStep, 'big alt no')];
 }
