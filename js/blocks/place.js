@@ -46,8 +46,10 @@ export const wayOf = (f) => (HOLES.has(f.k) ? -1 : f.way ? { out: 1, in: -1, bot
 export const turnOf = (f) => f.q || qAxis([0, 0, 1], f.r || 0);
 /** How many times bigger a part has been made each way: d is the size wanted, d0 the size it had. */
 export const grown = (f) => (f.d && f.d0 ? ['w', 'd', 'h'].map((k) => (Math.abs(f.d[k] - f.d0[k]) < 1e-4 || !f.d0[k] ? 1 : f.d[k] / f.d0[k])) : [1, 1, 1]);
+/** A step that picks up several parts (`of`) is the same step for each of them: they move together, and each is sized by itself. */
+export const eachOf = (f) => (f.of ? f.of.map((o) => { const { of, e, e0, ...g } = f; return { ...g, ...o, d: Object.fromEntries(Object.entries(o.d0).map(([k, v]) => [k, Math.abs(e[k] - e0[k]) < 1e-4 || !e0[k] ? v : (v * e[k]) / e0[k]])) }; }) : [f]);
 /** Is this part step doing nothing yet? */
-export const idle = (f) => f.t === 'part' && !f.copy && !f.flip && (!f.pat || f.pat.k === 'none') && same(seat(f), shiftBy(0, 0, 0));
+export const idle = (f) => f.t === 'part' && !(f.of && ['w', 'd', 'h'].some((k) => Math.abs(f.e[k] - f.e0[k]) >= 1e-4)) && !f.copy && !f.flip && (!f.pat || f.pat.k === 'none') && same(seat(f), shiftBy(0, 0, 0));
 /** The mirror a part is copied across: an upright one over a line on the table, or a level one at height cz. */
 export function flipOf(fl) {
   if (fl.way === 'top') return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 2 * fl.cz];
