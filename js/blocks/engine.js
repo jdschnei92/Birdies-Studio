@@ -172,13 +172,13 @@ const extraFor = (page, paths) => (paths.some((p) => !p.c) ? faceOnPage(page) : 
 const solidsOf = (s) => (s ? K.getSubShapes(s, 'solid') : []);
 const gather = (l) => (l.length === 1 ? l[0] : K.makeCompound(l));
 /** Volume from the triangles. The exact sum can take a minute on a flower of curved petals. */
-function bulk(s) {
-  const { positions: p, indices: t } = K.meshShape(s, { linearDeflection: 0.05, angularDeflection: 0.2 });
+function bulk(s, dev = 0.05, ang = 0.2) {
+  const { positions: p, indices: t } = K.meshShape(s, { linearDeflection: dev, angularDeflection: ang });
   let v = 0;
   for (let i = 0; i < t.length; i += 3) { const a = t[i] * 3, b = t[i + 1] * 3, c = t[i + 2] * 3; v += p[a] * (p[b + 1] * p[c + 2] - p[b + 2] * p[c + 1]) + p[a + 1] * (p[b + 2] * p[c] - p[b] * p[c + 2]) + p[a + 2] * (p[b] * p[c + 1] - p[b + 1] * p[c]); }
   return v / 6;
 }
-const tidy = (s) => { let u = s; try { const t = K.unifySameDomain(s), v = bulk(s); if (Math.abs(bulk(t) - v) < 5e-3 * Math.abs(v) + 0.01) u = t; } catch { /* keep the untidied one */ } const l = solidsOf(u); return l.length ? gather(l) : null; };
+const tidy = (s) => { let u = s; try { const t = K.unifySameDomain(s); if (K.subShapeCount(t, 'face') !== K.subShapeCount(s, 'face') || K.subShapeCount(t, 'edge') !== K.subShapeCount(s, 'edge')) { const v = bulk(s); if (Math.abs(bulk(t) - v) < 5e-3 * Math.abs(v) + 0.01) u = t; } } catch { /* keep the untidied one */ } const l = solidsOf(u); return l.length ? gather(l) : null; };
 function combine(st, tool, cut) {
   if (cut) {
     if (!st.shape) throw new Oops("There's nothing to cut yet.");
@@ -262,7 +262,7 @@ function copied(s, pat, frame) {
 }
 
 /** Try the size asked for; if the corner is too tight, find the biggest that fits. */
-function largest(want, make, good = (s) => bulk(s) > 1e-6) {
+function largest(want, make, good = (s) => bulk(s, 1, 0.8) > 1e-6) {
   let err;
   const ok = (v) => { const m = K.checkpoint(); try { const s = make(v); if (s && K.isValid(s) && good(s)) return s; } catch (e) { err = e; } K.releaseSince(m); return null; };
   const s = ok(want);
@@ -274,6 +274,14 @@ function largest(want, make, good = (s) => bulk(s) > 1e-6) {
   return [t, v];
 }
 
+/** What is left of a part when some of its pieces are taken out: the others, joined up. Kept with the step, as it is wanted again at every move. */
+function leftOf(st, mates) {
+  if (!mates.length) return [];
+  if (mates.length < 2) return solidsOf(mates[0].s);
+  const key = mates.map((q) => st.pcs.indexOf(q)).join();
+  if (st.left?.key !== key || st.left.pcs !== st.pcs) { const mark = K.checkpoint(); st.left = { key, pcs: st.pcs, mark, l: solidsOf(tidy(joined(mates.map((q) => q.s)))) }; }
+  return st.left.l;
+}
 /** The separate part a step means: the one nearest the spot that was tapped. With `one` it is a single piece of it. */
 function partOf(st, f) {
   const all = solidsOf(st.shape), v = K.makeVertex(...f.at), near = (l) => { let k = 0, bd = Infinity; l.forEach((s, j) => { const d = K.distanceBetween(v, s); if (d < bd + 1e-3) { k = j; bd = Math.min(d, bd); } }); return k; };
@@ -282,13 +290,15 @@ function partOf(st, f) {
     const F = eachOf(f), P = f.one ? piecesOf(st) : all.map((s) => ({ s })), at = (p) => { const q = K.makeVertex(...p), d = P.map((z) => K.distanceBetween(q, z.s)); let k = 0; d.forEach((x, j) => { if (x < d[k] + (f.one ? 1e-3 : 0)) k = j; }); return k; };
     const ks = [], group = [];
     F.forEach((g, n) => { const k = at(g.at); if (!ks.includes(k)) { ks.push(k); group.push({ s: P[k].s, f: g, n }); } });
-    const is = [...new Set(ks.map((k) => (f.one ? st.home[k] : k)))], mates = f.one ? P.filter((_, j) => !ks.includes(j) && is.includes(st.home[j])) : [], left = mates.length ? solidsOf(mates.length > 1 ? tidy(joined(mates.map((q) => q.s))) : mates[0].s) : [];
+    const is = [...new Set(ks.map((k) => (f.one ? st.home[k] : k)))], mates = f.one ? P.filter((_, j) => !ks.includes(j) && is.includes(st.home[j])) : [], left = leftOf(st, mates);
     return { i: is[0], is, k: ks[0], ks, me: gather(group.map((g) => g.s)), group, rest: [...all.filter((_, j) => !is.includes(j)), ...left], mates: mates.length };
   }
   const single = (o) => ({ ...o, is: [o.i], ks: [o.k], group: [{ s: o.me, f, n: 0 }] });
   if (!f.one) { const d = all.map((s) => K.distanceBetween(v, s)), i = d.indexOf(Math.min(...d)); return single({ i, me: all[i], rest: all.filter((_, j) => j !== i) }); }
-  const P = piecesOf(st), k = near(P.map((q) => q.s)), i = st.home[k], mates = P.filter((_, j) => j !== k && st.home[j] === i);
-  const others = all.filter((_, j) => j !== i), left = mates.length ? solidsOf(mates.length > 1 ? tidy(joined(mates.map((q) => q.s))) : mates[0].s) : [];
+  const P = piecesOf(st), spot = f.at.join(), known = st.near?.pcs === P ? st.near : (st.near = { pcs: P, at: new Map() });
+  if (!known.at.has(spot)) known.at.set(spot, near(P.map((q) => q.s)));
+  const k = known.at.get(spot), i = st.home[k], mates = P.filter((_, j) => j !== k && st.home[j] === i);
+  const others = all.filter((_, j) => j !== i), left = leftOf(st, mates);
   return single({ i, k, me: P[k].s, rest: [...others, ...left], mates: mates.length });
 }
 /** Everything a part step keeps where it was. */
@@ -297,7 +307,7 @@ const staying = (st, f, { rest }) => (f.copy || f.flip ? solidsOf(st.shape) : re
 const wears = (s, t) => K.distanceBetween(s, t.face) < 0.01 && K.getSubShapes(s, 'face').some((q) => onSame(q, t.face) && K.distanceBetween(q, t.face) < 0.01);
 
 // ---------- making a part longer, wider or taller ----------
-const boxOf = (s) => { const { positions: p } = K.meshShape(s, { linearDeflection: 0.02, angularDeflection: 0.1 }), b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity]; for (let i = 0; i < p.length; i++) { const k = i % 3; if (p[i] < b[k]) b[k] = p[i]; if (p[i] > b[k + 3]) b[k + 3] = p[i]; } return b; };
+const boxOf = (s) => { const b = K.getBoundingBox(s), e = 2e-7; return [b.xmin + e, b.ymin + e, b.zmin + e, b.xmax - e, b.ymax - e, b.zmax - e]; };
 /** Uneven stretching turns every side into a free-form one. This puts the flat ones and the straight lines back. */
 function crisp(s) {
   const flatten = (f) => {
@@ -345,7 +355,8 @@ function reposed(s, f) {
     const own = mul(shiftBy(...f.c), qMat(f.q0 || [0, 0, 0, 1]));
     s = K.transform(resized(K.transform(s, inv(own)), k), own);
   }
-  s = K.transform(s, seat({ ...f, d: undefined }));
+  const M = seat({ ...f, d: undefined });
+  s = [[0, 1], [5, 1], [10, 1], [1, 0], [2, 0], [4, 0], [6, 0], [8, 0], [9, 0]].every(([k, v]) => Math.abs(M[k] - v) < 1e-12) ? K.located(s, M) : K.transform(s, M); // only slid along: what is known of its sides stays known
   if (f.flip) { const n = acrossOf(f.flip); return [K.mirror(s, V([f.flip.cx || 0, f.flip.cy || 0, f.flip.cz || 0]), V(n))]; }
   return copied(s, f.pat, BED);
 }
@@ -360,12 +371,21 @@ function posed({ group }, f) {
 // The build itself is always one joined-up shape. The pieces it came from are only worked out when she picks one, so they
 // cost nothing until then. Something begun on the table is a piece, and so is every copy; what is built on a piece belongs to it,
 // unless its step says `apart`: then it is a piece of its own, with its own color even where it touches.
-const touching = (a, b) => { const p = K.getBoundingBox(a), q = K.getBoundingBox(b), e = 0.01; return p.xmin < q.xmax + e && q.xmin < p.xmax + e && p.ymin < q.ymax + e && q.ymin < p.ymax + e && p.zmin < q.zmax + e && q.zmin < p.zmax + e && K.distanceBetween(a, b) < 1e-3; };
+const looseBox = (s) => K.getBoundingBox(s, { precise: false }), sidesOf = (s) => K.subShapeHashes(s, 'face', 0x7fffffff); // the exact box of a wavy shape takes a hundred times as long
+const overlap = (p, q, e = 0.01) => p.xmin < q.xmax + e && q.xmin < p.xmax + e && p.ymin < q.ymax + e && q.ymin < p.ymax + e && p.zmin < q.zmax + e && q.zmin < p.zmax + e;
+const touching = (a, b) => {
+  if (!overlap(looseBox(a), looseBox(b))) return false;
+  const have = new Set(sidesOf(a));
+  return (have.size && [...sidesOf(b)].some((h) => have.has(h))) || K.distanceBetween(a, b) < 1e-3; // sharing a side settles it at once
+};
 const cornerOf = (s) => K.getSubShapes(s, 'vertex')[0];
 /** Free every shape made since a mark. Pieces that were worked out after it are forgotten too, or a later step would reach for shapes that are gone. */
 function release(mark) {
   K.releaseSince(mark);
-  for (const s of states) if (s.pcsAt >= mark) s.pcs = s.home = s.pcsAt = s.marks = undefined;
+  for (const s of states) {
+    if (s.left?.mark >= mark) s.left = undefined;
+    if (s.pcsAt >= mark) s.pcs = s.home = s.pcsAt = s.marks = s.left = undefined;
+  }
 }
 function piecesOf(st) {
   if (!st.shape) return [];
@@ -375,10 +395,10 @@ function piecesOf(st) {
   for (const s of from) {
     const mark = K.checkpoint();
     let l;
-    try { l = piecesAfter(states[s.i - 1], s); } catch (e) { console.warn('pieces', s.f.t, e.message); l = []; }
+    try { l = [...piecesAfter(states[s.i - 1], s)]; } catch (e) { console.warn('pieces', s.f.t, e.message); l = []; }
     // a piece standing by itself is exactly that solid; a solid no piece accounts for is a new one
     const solids = solidsOf(s.shape);
-    let home = l.map((q) => { const v = cornerOf(q.s), d = solids.map((z) => K.distanceBetween(v, z)); return d.indexOf(Math.min(...d)); });
+    let home = l.map((q) => { if (solids.length === 1) return 0; const v = cornerOf(q.s), d = solids.map((z) => K.distanceBetween(v, z)); return d.indexOf(Math.min(...d)); });
     solids.forEach((z, i) => { const n = home.filter((h) => h === i).length; if (n === 1) l[home.indexOf(i)] = { ...l[home.indexOf(i)], s: z }; if (!n) { l.push({ id: `${s.f.id}+${i}`, s: z }); home.push(i); } });
     Object.assign(s, { pcs: l, home, pcsAt: mark });
   }
@@ -408,8 +428,8 @@ function piecesAfter(prev, st) {
     if (m.length < 2) return m.map((p) => ({ ...p, s: now[i] }));
     if (f.t === 'hollow') return i === r.at ? [{ id: m[0].id, s: now[i] }] : m; // hollowed out together, so they are one from now on
     return m.map((p) => { // round each piece's own edges. The corner where two of them meet belongs to neither
-      const es = K.getSubShapes(p.s, 'edge'), by = new Map();
-      for (const { e, r: size, i: at } of r.edges) if (at === i && touching(e, p.s)) { const k = es.findIndex((q) => touching(e, q) && sameEdge(e, q)); if (k >= 0) by.set(k, size); }
+      const es = K.getSubShapes(p.s, 'edge'), by = new Map(), boxes = [];
+      for (const { e, r: size, i: at } of r.edges) if (at === i) { const b = looseBox(e), k = es.findIndex((q, j) => overlap(b, (boxes[j] ||= looseBox(q))) && sameEdge(e, q)); if (k >= 0) by.set(k, size); }
       if (!by.size) return p;
       const l = [...by.keys()].map((k) => es[k]), size = Math.min(...by.values());
       try { const s = f.bevel ? K.chamfer(p.s, l, size) : K.fillet(p.s, l, size); if (K.isValid(s) && solidsOf(s).length === 1) return { ...p, s: solidsOf(s)[0] }; } catch { /* too tight on its own */ }
@@ -471,10 +491,10 @@ function marks(st) {
 function marked(m, l, faces) {
   const first = m.tints.length, at = (q) => first + l.indexOf(q), clear = (a, b) => a.xmin > b.xmax + 0.01 || b.xmin > a.xmax + 0.01 || a.ymin > b.ymax + 0.01 || b.ymin > a.ymax + 0.01 || a.zmin > b.zmax + 0.01 || b.zmin > a.zmax + 0.01;
   m.tints = [...m.tints, ...l.map((q) => q.n)];
-  const own = [...l].reverse().map((q) => ({ q, box: K.getBoundingBox(q.p.s), sides: K.getSubShapes(q.p.s, 'face').map((s) => ({ s, box: K.getBoundingBox(s) })) })), bits = new Map();
+  const own = [...l].reverse().map((q) => ({ q, box: looseBox(q.p.s), sides: K.getSubShapes(q.p.s, 'face').map((s) => ({ s, box: looseBox(s) })) })), bits = new Map();
   const meshOf = (z) => z.mesh ||= K.meshShape(z.s, { linearDeflection: m.dev, angularDeflection: 0.22 });
   m.faces.forEach((f, i) => {
-    const whole = faces[i], box = K.getBoundingBox(whole), near = own.map((o) => ({ ...o, on: clear(box, o.box) ? [] : o.sides.filter((z) => !clear(box, z.box) && onSame(z.s, whole)) })).filter((o) => o.on.length);
+    const whole = faces[i], box = looseBox(whole), plain = f.plane || !/spline|bezier|extrusion|revolution|other/i.test(f.c), near = own.map((o) => ({ ...o, on: clear(box, o.box) ? [] : o.sides.filter((z) => !clear(box, z.box) && (plain ? onSame(z.s, whole) : !K.surfaceType(z.s).startsWith('plane'))) })).filter((o) => o.on.length);
     if (!near.length) return;
     // Worked out on the triangles that are drawn. Asking the modeller for the shared part of two sides can take it forever on wavy outlines
     if (f.plane) return X.scoped(() => {
@@ -488,12 +508,12 @@ function marked(m, l, faces) {
       }
       if (cut.length && all > 0) bits.set(i, [...cut, ...(left ? [[left, f.s]] : [])].map(([c, h]) => [X.standing(f.plane, c), h]));
     });
-    const step = Math.max(3, Math.ceil(f.n / 36) * 3), spot = []; // a curved side: some spots on it tell whose it is
-    for (let k = f.a; k < f.a + f.n; k += step) spot.push(K.makeVertex(...[0, 1, 2].map((c) => (m.pos[m.idx[k] * 3 + c] + m.pos[m.idx[k + 1] * 3 + c] + m.pos[m.idx[k + 2] * 3 + c]) / 3)));
-    const plain = !/spline|bezier|extrusion|revolution|other/i.test(f.c), A0 = plain ? K.getSurfaceArea(whole) : 0, cut = [];
+    const step = Math.max(3, Math.ceil(f.n / 72) * 3), spot = []; // a curved side: some spots on it tell whose it is
+    if (!plain) for (let k = f.a; k < f.a + f.n; k += step) spot.push([0, 1, 2].map((c) => (m.pos[m.idx[k] * 3 + c] + m.pos[m.idx[k + 1] * 3 + c] + m.pos[m.idx[k + 2] * 3 + c]) / 3));
+    const A0 = plain ? K.getSurfaceArea(whole) : 0, cut = [];
     let g = whole;
     for (const { q, on } of near) {
-      if (!plain) { if (spot.filter((v) => on.some((z) => K.distanceBetween(v, z.s) < m.dev * 1.5)).length > spot.length / 2) { f.h = at(q); break; } continue; }
+      if (!plain) { if (X.beside(spot, on.map(meshOf), m.dev * 1.5) > spot.length / 2) { f.h = at(q); break; } continue; }
       if (!on.some((z) => K.distanceBetween(z.s, whole) < 0.01)) continue;
       let c, a = 0;
       try { c = K.common(g, q.p.s); a = K.getSurfaceArea(c); } catch { continue; }
@@ -731,7 +751,7 @@ const STEPS = {
     if (idle(f)) return { shape: st.shape, idle: true };
     const own = partOf(st, f), { rest, i, k, mates } = own, parts = posed(own, f), all = joined(parts), stay = staying(st, f, own), now = f.one || f.copy || f.flip;
     // well clear of everything else there is nothing to work out
-    const clear = now && stay.every((s) => !touching(s, all)), shape = !stay.length ? gather(solidsOf(all)) : clear ? gather([...stay, ...solidsOf(all)]) : tidy(K.fuse(gather(stay), all));
+    const apart = (a, b) => a.xmin > b.xmax || b.xmin > a.xmax || a.ymin > b.ymax || b.ymin > a.ymax || a.zmin > b.zmax || b.zmin > a.zmax, here = now && looseBox(all), clear = now && stay.every((s) => apart(looseBox(s), here)), shape = !stay.length ? gather(solidsOf(all)) : clear ? gather([...stay, ...solidsOf(all)]) : tidy(K.fuse(gather(stay), all));
     let paint;
     if (now) {
       const go = own.group.flatMap((g) => carried(st.paint.filter((t) => wears(g.s, t)), spots(g.f, BED))); // a copy's textures are its own
@@ -843,6 +863,7 @@ function replay(feats) {
   const own = feats.findIndex((f) => f.apart); // from here on the pieces decide the colors
   for (; i < feats.length; i++) {
     if ((feats[i].one || (own >= 0 && i >= own)) && i) piecesOf(states[i - 1]); // kept with the earlier steps, so moving the piece again doesn't work them out again
+    warm(states[i - 1], feats[i]);
     const mark = K.checkpoint(), prev = states[i - 1] || { shape: null, planes: new Map(), paint: [] };
     states.push({ ...step(prev, feats[i]), i, key: keys[i], mark });
   }
@@ -851,6 +872,11 @@ function replay(feats) {
   return states[feats.length - 1] || { shape: null, planes: new Map(), paint: [] };
 }
 
+/** Work out what a moving piece leaves behind before the step itself, so that it outlasts the step. */
+function warm(st, f) { if (st?.shape && f.t === 'part' && f.one && !f.copy && !f.flip) try { piecesOf(st); partOf(st, f); } catch { /* the step itself will say */ } }
+
+let drawn = []; // the steps whose picture is kept, so that going back to one is quick
+const leans = new Map(); // which way a curved side faces at an edge: most sides stay as they were from one step to the next
 /** What each edge is like: whether it is a real corner, and which planes meet there. */
 function edgeInfo(shape, edges, planes) {
   const faces = K.getSubShapes(shape, 'face'), geo = faces.map(planeOf), of = edges.map(() => []);
@@ -863,7 +889,7 @@ function edgeInfo(shape, edges, planes) {
     const fs = of[i];
     let smooth = fs.length < 2;
     if (!smooth) {
-      const n = fs.slice(0, 2).map((q) => { if (geo[q]) return geo[q].n; const uv = K.uvFromPoint(faces[q], V(mid)); return unit(A(K.surfaceNormal(faces[q], uv.u, uv.v))); });
+      const n = fs.slice(0, 2).map((q) => { if (geo[q]) return geo[q].n; const key = `${K.hashCode(e, 0x7fffffff)} ${K.hashCode(faces[q], 0x7fffffff)} ${K.shapeOrientation(faces[q])} ${mid.map((v) => v.toFixed(4))}`, got = leans.get(key); if (got) return got; const uv = K.uvFromPoint(faces[q], V(mid)); const n = unit(A(K.surfaceNormal(faces[q], uv.u, uv.v))); if (leans.size > 20000) leans.clear(); leans.set(key, n); return n; });
       smooth = dot(n[0], n[1]) > 0.996;
     }
     return { i, p: mid, z1, smooth, k: fs.map((q) => names[q]).filter(Boolean), round: K.curveType(e) !== 'line' };
@@ -895,7 +921,7 @@ function describe(st, dev = 0.06, ang = 0.22) {
 /** describe(), with the textures on. `skin` is what the finished surface looks like; picking still goes by the plain sides. */
 function finished(st, dev, ang, plain, own = plain ? [] : marks(st)) {
   const m = describe(st, dev, ang);
-  if (m) m.tints = tints(st);
+  if (m) { m.tints = tints(st); if (own.length) m.mixed = [...new Set(own.map((q) => q.home))]; } // the parts that hold a New piece
   if (!m || (!st.paint.length && !own.length)) return { m, said: {} };
   const all = K.getSubShapes(st.shape, 'face');
   if (!st.paint.length) { marked(m, own, m.faces.map((f) => all[f.i])); return { m, said: {} }; }
@@ -943,7 +969,7 @@ function middle(P, k, home) {
   return { way: ['lr', 'ud', 'top'][j], v: (b[j] + b[j + 3]) / 2 };
 }
 /** The build a step works on. Its pieces are worked out first if the step needs them, so that they outlast the call. */
-const ready = (feats, f) => { const st = replay(feats); if (f.one) piecesOf(st); return st; };
+const ready = (feats, f) => { const st = replay(feats); if (f.one) piecesOf(st); warm(st, f); return st; };
 
 export const api = {
   /** A ready-made shape on its own, to show while it is being moved. */
@@ -952,8 +978,9 @@ export const api = {
     try { const q = K.meshShape(solidAt({ k, op, way }, d), { linearDeflection: 0.08, angularDeflection: 0.22 }); return { pos: q.positions.slice(), nor: q.normals.slice(), idx: q.indices.slice() }; } finally { release(m); }
   },
   /** The part under a spot, or with `one` the single piece: its middle, its size along its own directions, and whether the last step already moved it. */
-  piece(feats, p, one) {
-    const st = replay(feats), P = piecesOf(st), m = K.checkpoint();
+  piece(feats, p, one, mirror) {
+    const st = replay(feats), P = piecesOf(st); if (one && !Array.isArray(p[0])) warm(st, { t: 'part', one, at: p });
+    const m = K.checkpoint();
     if (Array.isArray(p[0])) try { // several: each by itself, and the box round them all. Picking one twice leaves it out
       const at = new Map();
       for (const q of p) { const { i, k } = partOf(st, { at: q, one }), key = one ? k : i; if (at.has(key)) at.delete(key); else at.set(key, q); }
@@ -966,7 +993,7 @@ export const api = {
     try {
       const { i, k, me } = partOf(st, { at: p, one }), mine = one ? [P[k]] : P.filter((_, j) => st.home[j] === i), q0 = (mine.length === 1 && mine[0].q) || [0, 0, 0, 1];
       const b = boxOf(K.transform(me, inv(qMat(q0)))), r = (v) => Math.round(v * 20) / 20, last = feats[feats.length - 1];
-      return { c: app(qMat(q0), [0, 1, 2].map((j) => (b[j] + b[j + 3]) / 2)), d0: { w: r(b[3] - b[0]), d: r(b[4] - b[1]), h: r(b[5] - b[2]) }, q0, many: mine.length, pieces: P.length, again: last?.t === 'part' && !last.of && !!last.one === !!one && mine.every((q) => q.by === last.id), mid: one ? middle(P, k, st.home) : null, edge: [0, 1, 2, 3, 4, 5].map((j) => (j < 3 ? Math.min : Math.max)(...[0, 1, 2, 3, 4, 5, 6, 7].map((n) => app(qMat(q0), [b[n & 1 ? 3 : 0], b[n & 2 ? 4 : 1], b[n & 4 ? 5 : 2]])[j % 3]))) };
+      return { c: app(qMat(q0), [0, 1, 2].map((j) => (b[j] + b[j + 3]) / 2)), d0: { w: r(b[3] - b[0]), d: r(b[4] - b[1]), h: r(b[5] - b[2]) }, q0, many: mine.length, pieces: P.length, again: last?.t === 'part' && !last.of && !!last.one === !!one && mine.every((q) => q.by === last.id), mid: one && mirror ? middle(P, k, st.home) : null, edge: [0, 1, 2, 3, 4, 5].map((j) => (j < 3 ? Math.min : Math.max)(...[0, 1, 2, 3, 4, 5, 6, 7].map((n) => app(qMat(q0), [b[n & 1 ? 3 : 0], b[n & 2 ? 4 : 1], b[n & 4 ? 5 : 2]])[j % 3]))) };
     } catch (e) { return { err: e.message }; } finally { release(m); }
   },
   /** What a part step picks up, and the build it leaves behind, each ready to show. */
@@ -974,7 +1001,7 @@ export const api = {
     const st = ready(feats, f), old = tints(st), m = K.checkpoint();
     try {
       const own = partOf(st, f), stay = staying(st, f, own), was = solidsOf(st.shape), worn = (l) => st.paint.filter((t) => l.some((s) => wears(s, t)));
-      const mk = marks(st), held = (q) => (f.one ? own.ks.some((k) => q.p === st.pcs[k]) : own.is.includes(q.home)), some = (l, own, tint, paint) => l.length && finished({ shape: gather(l), planes: st.planes, paint: paint || worn(l), tint: tint || l.map((s) => old[Math.max(0, was.findIndex((w) => touching(w, s)))] ?? 0) }, undefined, undefined, false, own).m;
+      const mk = marks(st), held = (q) => (f.one ? own.ks.some((k) => q.p === st.pcs[k]) : own.is.includes(q.home)), some = (l, own, tint, paint) => l.length && finished({ shape: gather(l), planes: st.planes, paint: paint || worn(l), tint: tint || l.map((s) => old[Math.max(0, (was.length > 1 ? was.findIndex((w) => touching(w, s)) : 0))] ?? 0) }, undefined, undefined, false, own).m;
       const put = own.group.map((g) => ({ f: { ...g.f, u: 0, v: 0, z: 0, q: undefined, r: undefined, flip: undefined, pat: undefined }, s: g.s })).map((g) => ({ ...g, t: f.of ? reposed(g.s, g.f)[0] : g.s })); // several are shown in their new sizes
       const sized = f.of && st.paint.length && own.group.length ? { paint: put.flatMap((g) => carried(st.paint.filter((t) => wears(g.s, t)), spots(g.f, BED))) } : null;
       const t = some(put.map((g) => g.t), mk.filter(held).map((q) => (f.of ? { ...q, p: { ...q.p, s: f.one ? put[own.ks.findIndex((k) => st.pcs[k] === q.p)].t : reposed(q.p.s, put[own.is.indexOf(q.home)].f)[0] } } : q)), own.group.map((_, n) => old[f.one ? st.home[own.ks[n]] : own.is[n]]), sized?.paint), s = t.skin, b = f.q0 && boxOf(K.transform(own.me, inv(qMat(f.q0)))), r = (v) => Math.round(v * 20) / 20;
@@ -1001,31 +1028,6 @@ export const api = {
       }
       return { id: null, again, alone: false };
     } finally { release(m); }
-  },
-  /** What under this spot was built onto something else, and could be a piece of its own? Gives its step, or `late` when it has been moved or copied together with the rest. */
-  bit(feats, p) {
-    replay(feats);
-    const m = K.checkpoint();
-    let late = false;
-    try {
-      const st = states[feats.length - 1], near = st?.shape ? Math.max(0.05, away(st.shape, p) + 0.05) : 0.05; // a texture stands off the plain shape
-      for (let i = feats.length - 1; i > 0; i--) {
-        const f = feats[i], st = states[i];
-        if (st.err || !st.r || st.r.idle) continue;
-        if (f.t === 'part') {
-          const own = partOf(before(i), f), w = own.group.flatMap((g) => { const l = reposed(g.s, g.f); return spots(g.f, BED).filter((q, c) => away(l[c], p) < near); })[0];
-          if (w) p = app(inv(w), p);
-          if (f.one && (w || away(own.me, p) < near)) late = true;
-        } else if (['draw', 'solid', 'face'].includes(f.t)) try {
-          const r = STEPS[f.t](before(i), f), tool = r.parts ? joined(r.parts) : r.tool;
-          if (r.cut || !tool || away(tool, p) >= near) continue;
-          if (f.apart) return {};
-          if (f.t === 'face') { const g = [f.f, ...(f.more || [])].sort((a, b) => Math.hypot(...a.p.map((v, j) => v - p[j])) - Math.hypot(...b.p.map((v, j) => v - p[j])))[0]; p = g.p; continue; } // a pulled side belongs to what it was pulled from
-          return f.on === 'bed' || f.on.board ? {} : { id: f.id, late };
-        } catch { /* not this one */ }
-      }
-      return {};
-    } catch (e) { return { err: e.message }; } finally { release(m); }
   },
   /** Let a shape fall towards its page until it touches something. `low` is its lowest spot when it isn't lifted. Returns the lift. */
   drop(feats, f, low) {
@@ -1110,8 +1112,9 @@ export const api = {
   },
   build(feats) {
     const st = replay(feats);
-    const mark = K.checkpoint(), { m: model, said } = finished(st);
-    release(mark);
+    const seen = st.r?.idle && states[st.i - 1] ? states[st.i - 1] : st; // a part that was only picked up changes nothing
+    if (!seen.done) { const mark = K.checkpoint(); seen.done = finished(seen); release(mark); drawn = [...drawn.filter((q) => q !== seen), seen]; if (drawn.length > 6) drawn.shift().done = undefined; }
+    const { m: model, said } = seen.done;
     return { model, steps: states.slice(0, feats.length).map((q, i) => ({ err: q.err || said[feats[i].id]?.err || '', used: q.used ?? said[feats[i].id]?.used, joins: q.joins && !(feats[i].one && states[i - 1]?.pcs?.[q.r?.k]?.apart), ...(feats[i].apart && { tint: marks(st).find((z) => z.p.apart === feats[i].id)?.n }), parted: q.r?.mates > 0 && !feats[i].copy && !feats[i].flip })) };
   },
   /** The page for a drawing made after `feats`, with the outline of the face it lies on. */

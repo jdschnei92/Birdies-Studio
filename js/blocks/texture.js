@@ -314,6 +314,24 @@ export function recolored({ pos, of }, ref, boxes) {
   return out;
 }
 
+/** How many of these spots lie on any of these meshes. */
+export function beside(spots, meshes, near) {
+  let n = 0;
+  const sub = (P, a, b) => [P[a] - P[b], P[a + 1] - P[b + 1], P[a + 2] - P[b + 2]];
+  for (const p of spots) {
+    search: for (const { positions: P, indices: I } of meshes) for (let i = 0; i < I.length; i += 3) {
+      const a = I[i] * 3, b = I[i + 1] * 3, c = I[i + 2] * 3;
+      if ([0, 1, 2].some((j) => p[j] < Math.min(P[a + j], P[b + j], P[c + j]) - near || p[j] > Math.max(P[a + j], P[b + j], P[c + j]) + near)) continue;
+      const u = sub(P, b, a), v = sub(P, c, a), w = [p[0] - P[a], p[1] - P[a + 1], p[2] - P[a + 2]], uu = dot(u, u), uv = dot(u, v), vv = dot(v, v), wu = dot(w, u), wv = dot(w, v), D = uu * vv - uv * uv;
+      if (D < 1e-12) continue;
+      const s = (vv * wu - uv * wv) / D, t = (uu * wv - uv * wu) / D, e = 0.05;
+      if (s < -e || t < -e || s + t > 1 + e) continue;
+      const q = [0, 1, 2].map((j) => w[j] - s * u[j] - t * v[j]);
+      if (dot(q, q) < near * near) { n++; break search; }
+    }
+  }
+  return n;
+}
 /** Some triangles of a flat side, as an area on its page. */
 export function flatArea(g, pos, idx, a, n) {
   const f = frameOf(g.n, g.d), l = [];

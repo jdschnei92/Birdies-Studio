@@ -52,7 +52,7 @@ function num(label, val, st, set, { unit: u = 'mm', color, min = -400, max = 400
 }
 /** Does a shape become part of what it sits on, a piece of its own, or a cut? What starts on the table is a piece of its own anyway. */
 const kindPicker = (f, cut, own, set) => options('', cut ? 'cut' : own && f.apart ? 'new' : 'add', [['add', 'Add on', 'addOn'], ...(own ? [['new', 'New piece', 'piece']] : []), ['cut', 'Cut away', 'cutIn']], (v) => { if (v === 'new') f.apart = true; else delete f.apart; set(v === 'new' ? 'add' : v); });
-const NEWPIECE = 'A piece of its own. Turn on Pick a piece to move or mirror it.';
+const NEWPIECE = 'A piece of its own. Double tap it to move or mirror it.';
 const note = (t, cls) => h('p', { class: cls }, t);
 let toastT = 0;
 function toast(t) { $('toast').textContent = t; $('toast').classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => $('toast').classList.remove('on'), 3400); }
@@ -69,7 +69,7 @@ const store = {
 };
 /** P is the build being worked on: { id, name, color, feats: [steps], th: { step id: picture }, thumb }. */
 let P = null, act = null, sel = null, arm = '', sk = null, bd = null, hist = [], hi = -1, S3 = null, moreOpen = false, several = false, snapOn = store.get('snap', true), prop = '';
-let pieceOn = false, curvy = false; // picking single pieces, and the Line tool's curvy way
+let curvy = false; // the Line tool's curvy way
 let tex = { k: 'brick', d: 0.6, size: 1 }; // the texture last used, offered first on the next side
 let mode = 'move', gz = null, placing = null, together = true, word = { font: 'round' }; // handles shown, the drag going on, the shape waiting for its spot, patterns move as one, the letters last used
 let results = [], cur = null; // what the modeller said about each step, and the model on screen
@@ -104,7 +104,7 @@ async function go(d) {
   const w = hist[hi];
   Object.assign(P, JSON.parse(w.s));
   S3.color(hue);
-  sel = null; arm = ''; dropPlacing(); S3.setTool(null); save(); heads();
+  sel = null; arm = ''; ahead = false; dropPlacing(); S3.setTool(null); save(); heads();
   const i = P.feats.findIndex((f) => f.id === w.act);
   if (sk) { if (w.sk && i === sk.i) { sk.sel = null; return changed(true); } leaveSketch(); }
   closeBoard();
@@ -148,7 +148,7 @@ const engine = (() => {
   return { ready, call, restart };
 })();
 let busyT = 0;
-function busy(on, text = 'Building') { clearTimeout(busyT); if (!on) $('busy').hidden = true; else busyT = setTimeout(() => { $('busy').textContent = text; $('busy').hidden = false; }, 350); }
+function busy(on, text = 'Building', wait = 350) { clearTimeout(busyT); if (!on) $('busy').hidden = true; else busyT = setTimeout(() => { $('busy').textContent = text; $('busy').hidden = false; }, wait); }
 let skip = false, good = ''; // `good`: the build when it was last worked out
 /** Something is taking very long: offer a way out, whatever the modeller is doing. */
 function stuck() { clearTimeout(busyT); $('busy').replaceChildren('This is taking long ', h('button', { onclick: unstick }, 'Go back a step')); $('busy').hidden = false; }
@@ -163,23 +163,24 @@ async function unstick() {
   if (changed && hist[hi - 1]) await go(-1); else { act = null; S3.setTool(null); await update(); }
 }
 
-let building = null, again = false;
+let building = null, again = false, ahead = false; // `ahead`: a part she moved is on screen in its new place, before the build has caught up
 /** Show the build as it stands (up to the step being changed). Only the newest wish is worked out. */
 function build() {
+  clearTimeout(restT); restT = 0;
   if (building) { again = true; return building; }
   building = (async () => {
     do {
       again = false;
       const p = P, feats = act && F()?.t !== 'texture' ? P.feats.slice(0, at() + 1) : P.feats;
-      busy(true);
+      busy(true, undefined, ahead ? 2000 : 350);
       try {
         const was = snapDoc(), ask = () => engine.call('build', sk ? feats.slice(0, -1) : feats), r = await ask().catch(async (e) => { if (skip) throw e; console.warn('build', e.message); if (!(await engine.restart())) throw e; return ask(); }); // once more with a fresh modeller before giving up
         if (p !== P || !P) break;
         r.steps.forEach((s, i) => { results[i] = { ...s, id: feats[i].id }; });
         cur = r.model;
         good = was;
-        if (!again && !gz) { S3.setModel(cur); preview(); lights(); size(); }
-      } catch (e) { if (skip) break; console.error(e); toast('Something went wrong. Try undo.'); }
+        if (!again && !gz && !restT) { ahead = false; S3.setModel(cur); preview(); lights(); size(); }
+      } catch (e) { ahead = false; if (skip) break; console.error(e); toast('Something went wrong. Try undo.'); }
     } while (again);
     building = null; busy(false);
     if (P) { story(); notes(); }
@@ -279,7 +280,7 @@ const HINTS = {
 };
 async function setArm(k) {
   if (act) await finish(true);
-  dropPlacing(); pieceOn = false;
+  dropPlacing();
   sel = null; arm = arm === k ? '' : k; panel(); tools(); lights(); notes();
 }
 /** Put a texture on the side that was tapped, or open the one it has. `m` is the model the side was tapped on. */
@@ -289,11 +290,43 @@ function textureOn(i, p, m = cur) {
   if (f.tex) return addStep({ t: 'texture', f: f.plane ? refFace(i, p, m) : { p, c: f.c }, ...f.as, over: true }).then(commit); // it came along with a copy, and changes here only
   return addStep({ t: 'texture', f: f.plane ? refFace(i, p, m) : { p, c: f.c }, ...tex }).then(commit);
 }
+let tapped = null, tapT = 0, first = Promise.resolve();
+/** Is this the second of two quick taps in one place? */
+function twice(e) {
+  const was = tapped, now = { t: performance.now(), x: e.clientX, y: e.clientY }, [ms, d] = touchy(e) ? [300, 26] : [450, 8];
+  const yes = !!was && now.t - was.t < ms && Math.hypot(now.x - was.x, now.y - was.y) < d;
+  tapped = yes ? null : now;
+  return yes;
+}
+/** Is this side on a part that is made of more than one piece? */
+const inPieces = (i) => !!cur?.mixed?.includes(cur.faces[i]?.s);
+/** The number of the New piece a spot on a side belongs to, or -1. */
+function newAt(i, p) {
+  const f = cur.faces[i], K = cur.skin;
+  if (!inPieces(i)) return -1;
+  if (f.h !== undefined) return f.h;
+  if (!K?.of) return -1;
+  let best = Infinity, h = -1;
+  for (let t = 0; t < K.pos.length; t += 9) { // one side can run over two pieces
+    const at = (j) => [K.pos[t + j] - p[0], K.pos[t + j + 1] - p[1], K.pos[t + j + 2] - p[2]], [a, b, c] = [at(0), at(3), at(6)], x = (u, v) => [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]], A = (u, v) => Math.hypot(...x(u, v));
+    const whole = A(b.map((v, j) => v - a[j]), c.map((v, j) => v - a[j])), over = (A(a, b) + A(b, c) + A(c, a) - whole) / Math.sqrt(whole || 1);
+    if (over < best) { best = over; h = K.of[t / 3]; }
+  }
+  return h >= cur.pieces ? h : -1;
+}
+/** One tap is for a side or an edge. Two quick taps on a build with separate pieces are for the whole piece. */
 async function tap(e) {
+  const plain = cur && !placing && !arm && !more(e) && !['round', 'texture'].includes(F()?.t), q = plain && S3.face(e, cur), one = q && inPieces(q.i);
+  if (tapT) { clearTimeout(tapT); tapT = 0; }
+  if (!q || !(one || cur.pieces > 1)) { tapped = null; return (first = tapOne(e)); }
+  if (twice(e)) { await first.catch(() => {}); sel = null; return pickPart(q.p, one); }
+  if (!touchy(e)) return (first = tapOne(e));
+  tapT = setTimeout(() => { tapT = 0; if (!arm && !sk && !placing) first = tapOne(e); }, 300); // on a phone the tools slide in and move the build, so see first if a second tap comes
+}
+async function tapOne(e) {
   const reach = touchy(e) ? 20 : 11;
   if (placing) return putDown(e);
   const add = more(e);
-  if (pieceOn && !arm) return tapPiece(e, add);
   if (!add && act && F()?.t === 'part' && act.pieces?.length > 1) { const q = S3.face(e, act.base); if (q) { act.mate = act.base.faces[q.i].s; panel(); return lights(); } }
   if (act && F()?.t === 'round' && act.base) { // tapping more edges adds them, tapping again takes them off
     const f = F(), i = S3.edge(e, act.base, reach);
@@ -319,7 +352,7 @@ async function tap(e) {
   }
   if (arm === 'texture') { if (face) return textureOn(face.i, face.p); toast(cur ? 'Tap a side of your build.' : 'Make something first.'); return update(); }
   if (add && ['pull', 'copy', 'mirror'].includes(arm)) return pickMore(e, face, flat, true);
-  if (arm === 'copy' || arm === 'mirror') { if (!face) { toast(cur ? 'Tap your build.' : 'Make something first.'); return update(); } return (arm === 'copy' ? copyPart : mirrorPart)(face.p, false, cur.faces[face.i].plane?.n); }
+  if (arm === 'copy' || arm === 'mirror') { if (!face) { toast(cur ? 'Tap your build.' : 'Make something first.'); return update(); } return (arm === 'copy' ? copyPart : mirrorPart)(face.p, newAt(face.i, face.p) >= 0, cur.faces[face.i].plane?.n); }
   if (arm) {
     if (face && !flat) { toast('That side is curved. Pick a flat one.'); return update(); }
     const on = face ? refFace(face.i, face.p) : 'bed', q = face ? null : S3.onPage(e, BEDF);
@@ -356,8 +389,11 @@ function pickMore(e, face, flat, side) {
 /** Push, pull or round everything that is picked, in one step. */
 const pullAll = () => addStep({ t: 'face', f: sel.ref, ...(sel.l && { more: sel.l.slice(1).map((q) => q.ref) }), h: 5 }).then(commit);
 const roundAll = (bevel) => addStep({ t: 'round', e: (sel.l || [sel]).map((q) => q.ref), r: 3, ...(bevel && { bevel: true }) }).then(commit);
-/** One spot on each part that is picked. */
-const spotsOf = () => { const l = [...new Map((sel.l || [sel]).map((q) => [q.s, q.p])).values()]; return l.length > 1 ? l : l[0]; };
+/** What the picked sides belong to: one spot on each part, or on each piece when all of them are New pieces. */
+function partsOf() {
+  const l = sel.l || [sel], ns = l.map((q) => newAt(q.i, q.p)), one = ns.every((n) => n >= 0), at = [...new Map(l.map((q, k) => [one ? ns[k] : q.s, q.p])).values()];
+  return { at: at.length > 1 ? at : at[0], one };
+}
 /** Let go of everything that is picked. Says whether there was anything. */
 async function letAllGo() {
   if (sk) { const had = !!sk.sel && !sk.pen.length; if (had) { sk.sel = null; drawPage(); panel(); } return had; }
@@ -370,7 +406,7 @@ let hover = -1;
 function lights() {
   if (!S3) return;
   const of = (m, k) => m.faces.flatMap((f, i) => (f.s === k ? [i] : [])), f = act && F();
-  if (f?.t === 'part' && !f.flip && !pieceOn && act.pieces?.length > 1 && act.mate !== undefined && mode === 'move') S3.lightFaces(act.base, of(act.base, act.mate));
+  if (f?.t === 'part' && !f.flip && !f.one && act.pieces?.length > 1 && act.mate !== undefined && mode === 'move') S3.lightFaces(act.base, of(act.base, act.mate));
   else if (sel?.l && sel.k !== 'edge' && cur && !sk) S3.lightFaces(cur, [...new Set(sel.l.flatMap((q) => (q.k === 'face' ? [q.i] : of(cur, q.s))))]);
   else if (sel?.k === 'part' && cur) S3.lightFaces(cur, of(cur, sel.s));
   else S3.lightFace(cur, sel?.k === 'face' && !sk && sel.i < (cur?.faces.length || 0) ? sel.i : -1);
@@ -544,7 +580,7 @@ function places(f) {
 function preview() {
   const f = act && F();
   if (!movable(f) || !act.tool || !act.page || sk) { if (!placing) S3.setTool(null); return; }
-  S3.setTool(act.tool, places(f), isHole(f) || f.op === 'cut' ? 'ghost' : gz?.on ? 'on' : f.one && !f.flip && !(f.copy && act.fresh) ? 'ghost' : 'off', f.t === 'part' ? act.tint : (f.apart && resultOf(f.id)?.tint) || 0);
+  S3.setTool(act.tool, places(f), isHole(f) || f.op === 'cut' ? 'ghost' : gz?.on || ahead ? 'on' : f.one && !f.flip && !(f.copy && act.fresh) ? 'ghost' : 'off', f.t === 'part' ? act.tint : (f.apart && resultOf(f.id)?.tint) || 0);
 }
 /** Put the build without this shape on screen, and let the shape itself follow the pointer. */
 function holdOn() { if (gz.on) return; gz.on = true; S3.setModel(act.base); S3.lightFace(null, -1); $('over').classList.add('held'); }
@@ -562,8 +598,11 @@ function placed(was, again) {
     }
     commit();
   }).catch((e) => console.error(e));
-  panel(); live();
-  return build();
+  panel();
+  if (f.t !== 'part' || !act.tool) { live(); return build(); }
+  // it already looks right, so the build can catch up when she pauses
+  ahead = true; S3.setModel(act.base); live();
+  clearTimeout(restT); restT = setTimeout(() => { restT = 0; if (P) build(); }, 400);
 }
 /** Change the shape from the panel. */
 function change(fn, again) {
@@ -634,9 +673,9 @@ function putDown(e) {
 const placePanel = () => [h('div', { class: 'head' }, h('h2', {}, (HOLE[placing.k] || SOLID[placing.k])[0])), note(placing.move ? 'Tap the new spot.' : 'Tap where it should go. It lands flat on the side you tap.'), btn('', 'Never mind', () => { dropPlacing(); update(); }, 'big alt')];
 /** A step that moves, copies or mirrors what was tapped: the whole joined-up part, or with `one` a single piece of it. */
 const partStep = (i, p, one, o) => (i.of ? { t: 'part', on: 'bed', at: i.p[0], c: i.c, u: 0, v: 0, z: 0, of: i.of, e0: i.d0, e: { ...i.d0 }, ...(one && { one: true }), ...o } : { t: 'part', on: 'bed', at: i.p || p, c: i.c, u: 0, v: 0, z: 0, d0: i.d0, d: { ...i.d0 }, q0: i.q0, ...(one && { one: true }), ...o });
-async function partAt(p, one) {
+async function partAt(p, one, mirror) {
   if (act) await finish(true);
-  const i = await engine.call('piece', P.feats, p, one);
+  const i = await engine.call('piece', P.feats, p, one, mirror);
   if (i.err || i.none) { if (i.err) toast(i.err); update(); return null; }
   return i;
 }
@@ -644,27 +683,8 @@ async function partAt(p, one) {
 async function pickPart(p, one) {
   const i = await partAt(p, one), last = P.feats[P.feats.length - 1];
   if (!i) return;
-  if (i.again) { await edit(last.id); if (one && act?.id === last.id) await bitAt(p, P.feats); return; }
-  const bit = one && !i.of ? await engine.call('bit', P.feats, i.p || p) : null;
+  if (i.again) return edit(last.id);
   await addStep(partStep(i, p, one));
-  if (bit?.id && act && F()?.one) { act.bit = bit; panel(); }
-  else if (one && i.pieces === 1) toast('This build is all one piece. Choose New piece when you pull a drawing out to keep it separate.');
-}
-/** Was the spot that was tapped on the piece in hand built onto it, so that it could be split off? */
-async function bitAt(p, feats) {
-  const id = act.id, bit = await engine.call('bit', feats, p);
-  if (act?.id !== id) return;
-  act.bit = bit?.id ? bit : null; panel();
-}
-/** What was tapped becomes a piece of its own, and is picked up. */
-async function splitOff() {
-  const f = F(), id = act.bit.id, p = f.at;
-  await finish(true); // nothing was moved yet, so this step goes away
-  const q = P.feats.find((z) => z.id === id);
-  if (!q) return;
-  q.apart = true;
-  await build(); commit();
-  return pickPart(p, true);
 }
 /** The pieces in hand become one piece. A single one joins everything it touches. */
 async function joinPieces(at) {
@@ -676,25 +696,6 @@ async function joinPieces(at) {
   if (err) P.feats = P.feats.filter((q) => q !== s); else { (P.th ||= {})[s.id] = S3.shot(108, true); commit(); }
   await update(); notes();
   toast(err || 'Joined into one piece.');
-}
-/** The switch is on: every tap picks a piece, and a tap beside the build puts it down. */
-async function tapPiece(e, add) {
-  const q = S3.face(e), f = act && F();
-  const on = !add && f?.t === 'part' && act.tool && S3.onTool(e, act.base);
-  if (on) { // the piece in hand, tapped somewhere else: that spot may be a bit that can be split off
-    if (f.one && !f.of && !f.copy && !f.flip) { if (idle(f)) f.at = on.p; await bitAt(on.p, P.feats); }
-    return;
-  }
-  if (!q) { if (act) await finish(); return; }
-  sel = null;
-  if (add && f?.t === 'part' && f.one && !f.copy && !f.flip) return pickPart([...eachOf(f).map((g) => thru3(spots(g, BEDF)[0], g.at)), q.p], true);
-  return pickPart(q.p, true);
-}
-async function togglePieces() {
-  const on = !pieceOn;
-  if (act) await finish(true);
-  pieceOn = on; sel = null; arm = '';
-  update(); notes();
 }
 const ROOM = 90; // half the printer's bed
 /** The first of some boxes that is on the bed and clear of everything else. */
@@ -714,7 +715,7 @@ async function copyPart(p, one) {
 }
 /** Its mirror image across a line she can drag. The line starts beside the side that was tapped. */
 async function mirrorPart(p, one, n) {
-  const i = await partAt(p, one);
+  const i = await partAt(p, one, true);
   if (!i) return;
   const b = i.edge, mid = [(b[0] + b[3]) / 2, (b[1] + b[4]) / 2].map((v) => Math.round(v)), W = b[3] - b[0], D = b[4] - b[1], g = 10, flip = { k: 'mirror', way: 'lr', a: 0, cx: mid[0], cy: mid[1] };
   if (i.mid) { const { way, v } = i.mid; flip.way = way; flip[{ lr: 'cx', ud: 'cy', top: 'cz' }[way]] = v; } // stuck on something: its twin goes on the other side of that
@@ -946,7 +947,6 @@ function movePanel(f) {
   if (f.flip) return flipPanel(f);
   const m = (part && !f.d && !f.of && mode === 'size') || (f.of && mode === 'turn') ? 'move' : mode;
   out.push(h('div', { class: 'modes' }, options('', m, [['move', 'Move', 'mv'], ...(f.of ? [] : [['turn', 'Turn', 'turn']]), ...(part && !f.d && !f.of ? [] : [['size', 'Size', 'size']])], (k) => { mode = k; panel(); lights(); })));
-  if (part && act.bit) out.push(act.bit.late || !idle(f) ? note('The bit you tapped was moved or copied together with the rest. Undo that first if you want to split it off.') : h('div', { class: 'f' }, btn('piece', 'Split off just this bit', splitOff, 'big'), note('The bit you tapped gets its own color. Then you can move, copy or mirror it by itself.')));
   if (part || (f.on === 'bed' && !hole && f.op !== 'cut')) out.push(h('div', { class: 'pairs' }, btn('copy', 'Copy', onward(f, copyPart), 'big alt'), btn('mirror', 'Mirror', onward(f, mirrorPart), 'big alt')));
   if (part && f.one && !f.flip && !f.copy && (f.of || cur?.tints.length > 1)) out.push(btn('join', f.of ? 'Join into one piece' : 'Join to what it touches', onward(f, (p) => joinPieces(f.of ? p : [p])), 'big alt'));
   const fall = () => { const id = act.id; engine.call('drop', before(), f, sizes(f).b[2]).then((r) => { if (act?.id !== id) return; if (r.err) return toast(r.err); if (Math.abs(r.z - (f.z || 0)) < 0.01) return toast('It is already resting.'); change((q) => { q.z = r.z; }); }); };
@@ -978,7 +978,7 @@ function linePanel(f) {
   const t = act.pieces.find((q) => q.s === act.mate) || [...act.pieces].sort((a, b) => S.dist([(a.b[0] + a.b[3]) / 2, (a.b[1] + a.b[4]) / 2], midOf(f)) - S.dist([(b.b[0] + b.b[3]) / 2, (b.b[1] + b.b[4]) / 2], midOf(f)))[0], { b } = sizes(f);
   const go = (i, k) => () => { const m = [f.u, f.v], mine = [b[i], (b[i] + b[i + 3]) / 2, b[i + 3]][k], to = [t.b[i], (t.b[i] + t.b[i + 3]) / 2, t.b[i + 3]][k], was = structuredClone(f); m[i] = to - mine; slideTo(f, was, ...m); placed(was); };
   const row = (i, l) => h('div', { class: 'opts', style: '--n:3' }, l.map((n, k) => h('button', { onclick: go(i, k) }, n)));
-  return [h('div', { class: 'f' }, h('b', {}, act.pieces.length > 1 ? 'Line up with the part nearest' : 'Line up with the other part'), row(0, ['Left edges', 'Middles', 'Right edges']), h('div', { style: 'height:8px' }), row(1, ['Front edges', 'Middles', 'Back edges'])), f.t === 'part' && !pieceOn && act.pieces.length > 1 ? note('The blue part is the one it lines up with. Tap another part to choose that instead.') : note('Parts that touch join into one.')].filter(Boolean);
+  return [h('div', { class: 'f' }, h('b', {}, act.pieces.length > 1 ? 'Line up with the part nearest' : 'Line up with the other part'), row(0, ['Left edges', 'Middles', 'Right edges']), h('div', { style: 'height:8px' }), row(1, ['Front edges', 'Middles', 'Back edges'])), f.t === 'part' && !f.one && act.pieces.length > 1 ? note('The blue part is the one it lines up with. Tap another part to choose that instead.') : note('Parts that touch join into one.')].filter(Boolean);
 }
 
 // ---------- patterns ----------
@@ -1515,8 +1515,8 @@ function moreShelf() {
     wide('dome', 'Dome', 'Puff a flat side up, or press it in like a dish.', on('dome', { t: 'dome', h: 5 })),
     wide('hollow', 'Hollow it out', 'Turn a solid shape into a cup or a box.', on('hollow', { t: 'hollow', w: 2 })),
     wide('lid', 'Add a lid', 'Make a lid that fits what you hollowed out.', addLid),
-    wide('copy', 'Copy', 'Make another one of a part, beside it.', () => (sel?.p ? copyPart(spotsOf(), false) : setArm('copy'))),
-    wide('mirror', 'Mirror', 'Copy a part across a line you can move.', () => (sel?.p ? mirrorPart(spotsOf(), false, sel.l ? undefined : sel.ref?.n) : setArm('mirror'))),
+    wide('copy', 'Copy', 'Make another one of a part, beside it.', () => (sel?.p ? copyPart(partsOf().at, partsOf().one) : setArm('copy'))),
+    wide('mirror', 'Mirror', 'Copy a part across a line you can move.', () => (sel?.p ? mirrorPart(partsOf().at, partsOf().one, sel.l ? undefined : sel.ref?.n) : setArm('mirror'))),
     wide('board', 'Tilted page', 'Draw on a page at any angle.', () => (face ? openBoard(face, face.p) : setArm('board'))),
     wide('coin', prop === 'coin' ? 'Put the coin away' : 'Compare with a coin', 'See how big it is next to a quarter.', () => setProp('coin')),
     wide('pencil2', prop === 'pencil' ? 'Put the pencil away' : 'Compare with a pencil', 'A new pencil is about 190 mm long.', () => setProp('pencil')));
@@ -1544,19 +1544,20 @@ function selPanel() {
   if (sel.l) {
     const n = sel.l.length, clear = btn('close', 'Let go of all', letAllGo, 'big alt'), tip = note('Tap one again to leave it out.');
     if (sel.k === 'edge') return [head(`${n} edges`), btn('roundE', 'Round them', () => roundAll(), 'big'), btn('bevel', 'Slice them flat', () => roundAll(true), 'big alt'), clear, tip];
-    const at = spotsOf(), many = Array.isArray(at[0]);
-    return [head(`${n} sides`), sel.l.every((q) => q.ref) && btn('pull', 'Push or pull them', pullAll, 'big'), btn('part', many ? `Move or size these ${at.length} parts` : 'Move this whole part', () => pickPart(at, false), 'big alt'),
-      h('div', { class: 'pairs' }, btn('copy', 'Copy', () => copyPart(at, false), 'big alt'), btn('mirror', 'Mirror', () => mirrorPart(at, false), 'big alt')), clear, tip];
+    const { at, one } = partsOf(), many = Array.isArray(at[0]);
+    return [head(`${n} sides`), sel.l.every((q) => q.ref) && btn('pull', 'Push or pull them', pullAll, 'big'), btn('part', many ? `Move or size these ${at.length} ${one ? 'pieces' : 'parts'}` : one ? 'Whole piece' : 'Move this whole part', () => pickPart(at, one), 'big alt'),
+      h('div', { class: 'pairs' }, btn('copy', 'Copy', () => copyPart(at, one), 'big alt'), btn('mirror', 'Mirror', () => mirrorPart(at, one), 'big alt')), clear, tip];
   }
   if (sel.k === 'edge') return [head('This edge'), btn('roundE', 'Round it', () => addStep({ t: 'round', e: [sel.ref], r: 3 }).then(commit), 'big'), btn('bevel', 'Slice it flat', () => addStep({ t: 'round', e: [sel.ref], r: 3, bevel: true }).then(commit), 'big alt')];
   const r = sel.ref, own = sel.own?.id && P.feats.find((f) => f.id === sel.own.id), name = own && (HOLE[own.k] || SOLID[own.k])[0].toLowerCase();
-  const grab = (m) => () => { const { id } = own; edit(id).then(() => { mode = m; panel(); overlay(); }); }, mine = [];
+  const grab = (m) => () => { const { id } = own; edit(id).then(() => { mode = m; panel(); overlay(); }); }, mixed = inPieces(sel.i), mine = [];
+  const whole = mixed && btn('piece', 'Whole piece', () => pickPart(sel.p, true), 'big alt');
   if (own && !sel.own.shared) mine.push(btn('mv', `Move, turn or size the ${name}`, grab('move'), 'big alt'));
   if (!sel.own?.alone || sel.own.shared) mine.push(btn('part', cur.pieces > 1 ? 'Move this whole part' : 'Move the whole build', () => pickPart(sel.p, false), 'big alt'));
-  mine.push(h('div', { class: 'pairs' }, btn('copy', 'Copy', () => copyPart(sel.p, false), 'big alt'), btn('mirror', 'Mirror', () => mirrorPart(sel.p, false, sel.ref?.n), 'big alt')));
+  if (!mixed) mine.push(h('div', { class: 'pairs' }, btn('copy', 'Copy', () => copyPart(sel.p, false), 'big alt'), btn('mirror', 'Mirror', () => mirrorPart(sel.p, false, sel.ref?.n), 'big alt')));
   const has = cur.faces[sel.i]?.tex, skin = btn('texture', has ? 'Change the texture' : 'Add a texture', () => textureOn(sel.i, sel.p), 'big alt');
-  if (sel.k === 'part') return [head(own ? (HOLE[own.k] || SOLID[own.k])[0] : 'This part'), ...mine, note('This side is curved. You can add a shape to it. To draw over it, use a tilted page from More tools.'), skin, btn('solid', 'Add a shape here', solidShelf, 'big alt')];
-  return [head('This side'), btn('draw', 'Draw on it', () => startDraw(r), 'big'), btn('text', 'Write on it', () => startDraw(r, 'text'), 'big alt'), btn('pull', 'Push or pull it', () => addStep({ t: 'face', f: r, h: 5 }).then(commit), 'big alt'), btn('dome', 'Dome it', () => addStep({ t: 'dome', f: r, h: 5 }).then(commit), 'big alt'), skin, btn('solid', 'Add a shape here', solidShelf, 'big alt'), btn('hollow', 'Hollow out from here', () => addStep({ t: 'hollow', f: r, w: 2 }).then(commit), 'big alt'), ...mine, note('Or drag the yellow arrow.')];
+  if (sel.k === 'part') return [head(own ? (HOLE[own.k] || SOLID[own.k])[0] : 'This part'), whole, ...mine, note('This side is curved. You can add a shape to it. To draw over it, use a tilted page from More tools.'), skin, btn('solid', 'Add a shape here', solidShelf, 'big alt')];
+  return [head('This side'), btn('draw', 'Draw on it', () => startDraw(r), 'big'), whole, btn('text', 'Write on it', () => startDraw(r, 'text'), 'big alt'), btn('pull', 'Push or pull it', () => addStep({ t: 'face', f: r, h: 5 }).then(commit), 'big alt'), btn('dome', 'Dome it', () => addStep({ t: 'dome', f: r, h: 5 }).then(commit), 'big alt'), skin, btn('solid', 'Add a shape here', solidShelf, 'big alt'), btn('hollow', 'Hollow out from here', () => addStep({ t: 'hollow', f: r, w: 2 }).then(commit), 'big alt'), ...mine, note('Or drag the yellow arrow.')];
 }
 function boardPanel() {
   const set = (k) => (v) => { bd[k] = v; boardFrame(); }, o = { end: () => {} };
@@ -1622,12 +1623,11 @@ function notes() {
   else if (f && r?.joins && !(f.one && !f.copy && !f.flip)) t = 'It touches another part, so they are joined. Slide it away to keep them apart.';
   else if (f?.t === 'texture') t = r?.used !== undefined && f.d < 0 && r.used < -f.d - 0.01 ? (r.used < 0.1 ? 'The wall is too thin here to press it in. Try raising it.' : `The wall is thin, so it goes in ${fmt(r.used)} mm here`) : '';
   else if (f && r?.used && r.used < (f.r ?? f.w) - 0.001) t = `${f.t === 'round' ? 'As round' : 'As thick'} as it can go here: ${fmt(r.used)} mm`;
-  else if (several && !act && (!arm || ['pull', 'copy', 'mirror'].includes(arm))) t = pieceOn ? 'Tap each piece you want. Tap one again to leave it out.' : `Tap all the ${arm ? 'sides' : 'sides or edges'} you want. Tap one again to leave it out.`;
+  else if (several && !act && (!arm || ['pull', 'copy', 'mirror'].includes(arm))) t = `Tap all the ${arm ? 'sides' : 'sides or edges'} you want. Tap one again to leave it out.`;
   else if (arm) t = HINTS[arm];
-  else if (pieceOn && cur) t = f ? '' : 'Tap the piece you want to move';
   else if (P && !P.feats.length) t = 'Tap Draw to start, or add a ready-made shape';
   $('hint').textContent = t;
-  $('stage').classList.toggle('aim', !!arm || !!placing || pieceOn);
+  $('stage').classList.toggle('aim', !!arm || !!placing);
 }
 const GEN = { w: 'Wide', h: 'Tall', t: 'Thick', cr: 'Corner', n: 'Sides', a: 'Slice' };
 function sketchPanel() {
@@ -1668,14 +1668,13 @@ function tools() {
       ...(moreOpen ? [s('bend', 'bend', 'Bend', 1), s('corner', 'corner', 'Round corner', 1), s('trim', 'trim', 'Trim', 1), s('outline', 'outline', 'Outline', 1)] : []), one('more', moreOpen ? 'close' : 'more', moreOpen ? 'Fewer' : 'More', () => { moreOpen = !moreOpen; if (!moreOpen && extra.includes(sk.tool)) setTool('move'); tools(); }));
     if (moreOpen && t.scrollWidth > t.clientWidth) t.querySelector('.on')?.scrollIntoView({ inline: 'center', block: 'nearest' });
   } else {
-    const open = $('shelf').hidden ? '' : $('shelf').dataset.k, f = act && F(), go = (fn) => () => { shut(); closeBoard(); dropPlacing(); pieceOn = false; fn(); };
+    const open = $('shelf').hidden ? '' : $('shelf').dataset.k, f = act && F(), go = (fn) => () => { shut(); closeBoard(); dropPlacing(); fn(); };
     t.replaceChildren(one('draw', 'draw', 'Draw', go(() => (sel?.k === 'face' ? startDraw(sel.ref) : !P.feats.length ? startDraw('bed') : setArm('draw'))), arm === 'draw'),
       one('pull', 'pull', 'Push / Pull', go(() => (sel?.k === 'face' && (sel.l || []).every((q) => q.ref) ? pullAll() : setArm('pull'))), arm === 'pull' || f?.t === 'face'),
       one('round', 'roundE', 'Round', go(() => (sel?.k === 'edge' ? roundAll() : setArm('round'))), arm === 'round' || f?.t === 'round'),
-      one('solid', 'solid', 'Add a shape', async () => { closeBoard(); dropPlacing(); pieceOn = false; if (act) { await finish(true); update(); } arm = ''; panel(); notes(); solidShelf(); }, open === 'solid' || !!placing || f?.t === 'solid'),
+      one('solid', 'solid', 'Add a shape', async () => { closeBoard(); dropPlacing(); if (act) { await finish(true); update(); } arm = ''; panel(); notes(); solidShelf(); }, open === 'solid' || !!placing || f?.t === 'solid'),
       one('texture', 'texture', 'Textures', go(() => (sel?.p && cur ? textureOn(sel.i, sel.p) : setArm('texture'))), arm === 'texture' || f?.t === 'texture'),
-      one('piece', 'piece', 'Pick a piece', () => { shut(); closeBoard(); dropPlacing(); togglePieces(); }, pieceOn),
-      one('more', 'more', 'More tools', async () => { closeBoard(); dropPlacing(); pieceOn = false; if (act) { await finish(true); update(); } arm = ''; panel(); notes(); moreShelf(); }, open === 'more'));
+      one('more', 'more', 'More tools', async () => { closeBoard(); dropPlacing(); if (act) { await finish(true); update(); } arm = ''; panel(); notes(); moreShelf(); }, open === 'more'));
   }
   $('zoom').replaceChildren(h('button', { id: 'bSnap', class: snapOn ? 'on' : '', role: 'switch', 'aria-checked': String(snapOn), html: icon('magnet'), onclick: () => { snapOn = !snapOn; store.set('snap', snapOn); tools(); } }, 'Snap'), h('button', { id: 'bMany', class: several ? 'on' : '', role: 'switch', 'aria-checked': String(several), html: icon('several'), onclick: () => { several = !several; if (several && sk && sk.tool !== 'move') setTool('move'); tools(); notes(); } }, 'Pick several'), btn('home', '', () => (sk ? (S3.view = fitView(), S3.look2D()) : S3.home()), 'ic', { 'aria-label': 'Back to the usual view', id: 'bView' }));
 }
@@ -1730,7 +1729,7 @@ function home() {
 }
 async function open(d, tip) {
   P = d ? { th: {}, ...structuredClone(d) } : { id: uid(), name: 'My build', color: COLORS[0], feats: [], th: {} };
-  act = null; sel = null; arm = ''; pieceOn = several = false; hist = []; hi = -1; results = []; cur = null; hover = -1; gz = null; placing = null; settled = Promise.resolve();
+  act = null; sel = null; arm = ''; several = false; hist = []; hi = -1; results = []; cur = null; hover = -1; gz = null; placing = null; settled = Promise.resolve();
   $('home').hidden = true; $('studio').hidden = false;
   $('name').value = P.name;
   if (!S3) { S3 = new Scene($('three')); S3.ondraw = overlay; S3.onsize = () => sk && S3.look2D(); wire(); }
@@ -1753,7 +1752,7 @@ function wire() {
   c.addEventListener('pointerdown', (e) => { down = down ? 'many' : { x: e.clientX, y: e.clientY, id: e.pointerId, b: e.button }; if (!$('shelf').hidden && !sk) { shut(); tools(); } document.activeElement?.blur?.(); });
   addEventListener('pointerup', (e) => { const d = down; if (e.isPrimary !== false) down = null; if (!d || d === 'many' || d.id !== e.pointerId || d.b || sk || bd || e.type !== 'pointerup') return; if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < (touchy(e) ? 9 : 5)) tap(e); });
   addEventListener('pointercancel', () => { down = null; });
-  c.addEventListener('pointermove', (e) => { if (touchy(e) || down || sk || bd || act || placing || pieceOn || (arm && arm !== 'round')) { if (hover >= 0) { hover = -1; overlay(); } return; } const i = S3.edge(e, cur, arm === 'round' ? 16 : 8); if (i !== hover) { hover = i; overlay(); } });
+  c.addEventListener('pointermove', (e) => { if (touchy(e) || down || sk || bd || act || placing || (arm && arm !== 'round')) { if (hover >= 0) { hover = -1; overlay(); } return; } const i = S3.edge(e, cur, arm === 'round' ? 16 : 8); if (i !== hover) { hover = i; overlay(); } });
   c.addEventListener('contextmenu', (e) => e.preventDefault());
   $('arrow').addEventListener('pointerdown', dragArrow);
   $('over').addEventListener('pointerdown', grabHandle);
@@ -1775,7 +1774,7 @@ addEventListener('keydown', (e) => {
   if (!P || /INPUT|TEXTAREA/.test(e.target.tagName)) { if (e.key === 'Enter') e.target.blur?.(); return; }
   if (!$('sheet').hidden) { if (e.key === 'Escape') $('sheet').hidden = true; return; }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); go(e.shiftKey ? 1 : -1); } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); go(1); } else if (e.key === 'Escape') {
-    if (sk) { if (sk.pen.length) { endPen(); panel(); } else { sk.sel = null; drawPage(); panel(); } } else if (bd) { closeBoard(); update(); } else if (placing) { dropPlacing(); update(); } else if (act) finish(); else { sel = null; arm = ''; pieceOn = false; shut(); update(); }
+    if (sk) { if (sk.pen.length) { endPen(); panel(); } else { sk.sel = null; drawPage(); panel(); } } else if (bd) { closeBoard(); update(); } else if (placing) { dropPlacing(); update(); } else if (act) finish(); else { sel = null; arm = ''; shut(); update(); }
   } else if (e.key === ' ') {
     const b = e.target.closest?.('button'), some = sk ? sk.sel : sel || act;
     if (some || (b && !b.matches(':focus-visible'))) { e.preventDefault(); b?.blur(); } // the space bar lets go of what is picked, and never presses the last button that was clicked
