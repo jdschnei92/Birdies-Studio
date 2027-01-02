@@ -2,7 +2,7 @@
 // Each little tile is a real solid. Tiles are laid out flat in millimetres (s along, t up, h out of the side),
 // trimmed to the side's outline, bent onto its surface, and joined to or cut from the build by Manifold.
 import { CS, M, MeshT, T, initKernel, scoped } from '../kernel.js';
-import { cross, dot, unit } from './place.js';
+import { cross, dot, frameOf, unit } from './place.js';
 
 export { initKernel, scoped };
 export const DEEPEST = 1; // mm either way: enough to see, little enough to print cleanly
@@ -312,6 +312,32 @@ export function recolored({ pos, of }, ref, boxes) {
     if (h >= 0) out.fill(h, t / 3, t / 3 + 3);
   }
   return out;
+}
+
+/** Some triangles of a flat side, as an area on its page. */
+export function flatArea(g, pos, idx, a, n) {
+  const f = frameOf(g.n, g.d), l = [];
+  for (let i = a; i < a + n; i += 3) {
+    const t = [0, 1, 2].map((k) => { const p = [0, 1, 2].map((j) => pos[idx[i + k] * 3 + j] - f.o[j]); return [dot(p, f.x), dot(p, f.y)]; });
+    if ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1]) < 0) t.reverse();
+    l.push(t);
+  }
+  return T(new CS(l, 'NonZero'));
+}
+/** What an area has in common with some others, and what is left of it. Hairlines along a shared outline don't count. */
+export function shared(area, others) {
+  const real = (c) => !T(c.offset(-0.08, 'Miter', 2)).isEmpty(), all = T(T(CS.union(others)).offset(0.01, 'Miter', 2)), both = T(area.intersect(all)), rest = T(area.subtract(all));
+  return real(both) ? { both, rest: real(rest) ? rest : null } : null;
+}
+/** The triangles of an area on a flat side, back where they belong. */
+export function standing(g, c) {
+  const f = frameOf(g.n, g.d), s = T(c.extrude(1)).getMesh(), P = s.vertProperties, n = s.numProp, positions = [], normals = [], indices = [];
+  for (let i = 0; i < s.triVerts.length; i += 3) {
+    const t = [0, 1, 2].map((k) => s.triVerts[i + k] * n);
+    if (!t.every((v) => P[v + 2] > 0.5)) continue;
+    for (const v of t) { indices.push(indices.length); for (let j = 0; j < 3; j++) { positions.push(f.o[j] + f.x[j] * P[v] + f.y[j] * P[v + 1]); normals.push(g.n[j]); } }
+  }
+  return { positions, normals, indices };
 }
 
 /** What lies round one face of a mesh: the faces across its outline, and how thick the build is behind it. */

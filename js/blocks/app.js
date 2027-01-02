@@ -120,23 +120,48 @@ const before = () => P.feats.slice(0, at());
 // ---------- the modeller ----------
 const engine = (() => {
   const wait = new Map();
-  let n = 0, w = null, local = null, ok, bad;
-  const ready = new Promise((a, b) => { ok = a; bad = b; });
+  let n = 0, w = null, local = null, ok, bad, ready, up = false;
   const fallback = async () => { if (local) return; local = true; w?.terminate(); try { local = await (await import('./worker.js')).start(); ok(); } catch (e) { console.error(e); bad(e); } };
-  try {
-    w = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-    w.onmessage = ({ data: d }) => { if (d.ready) ok(); else if (d.failed) { console.warn('worker:', d.failed); fallback(); } else { const q = wait.get(d.id); wait.delete(d.id); if (d.err) q?.[1](new Error(d.err)); else q?.[0](d.out); } };
-    w.onerror = (e) => { console.warn('worker:', e.message); if (!wait.size) fallback(); };
-  } catch (e) { console.warn(e); fallback(); }
+  const begin = () => {
+    ready = new Promise((a, b) => { ok = a; bad = b; });
+    try {
+      const me = (w = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' }));
+      me.onmessage = ({ data: d }) => { if (me !== w) return; if (d.ready) { up = true; ok(); } else if (d.failed) { console.warn('worker:', d.failed); fallback(); } else { const q = wait.get(d.id); wait.delete(d.id); if (d.err) q?.[1](new Error(d.err)); else q?.[0](d.out); } };
+      me.onerror = (e) => { console.warn('worker:', e.message); if (me === w && !wait.size && !up) fallback(); };
+    } catch (e) { console.warn(e); fallback(); }
+    return ready;
+  };
+  begin();
   const call = async (fn, ...args) => {
     await ready;
     if (local) { await new Promise((r) => setTimeout(r)); return local[fn](...structuredClone(args)); }
-    return new Promise((a, b) => { wait.set(++n, [a, b]); w.postMessage({ id: n, fn, args }); });
+    const long = fn !== 'stl' && setTimeout(stuck, 10000);
+    return new Promise((a, b) => { wait.set(++n, [a, b]); w.postMessage({ id: n, fn, args }); }).finally(() => { clearTimeout(long); if (!building && $('busy').firstElementChild) busy(false); });
   };
-  return { ready, call };
+  /** Start the modeller afresh, when it is stuck or has lost its way. Says whether that could be done. */
+  const restart = async () => {
+    if (local || !up) return false;
+    w.terminate(); const l = [...wait.values()]; wait.clear(); begin();
+    for (const q of l) q[1](new Error('started over'));
+    await ready; return true;
+  };
+  return { ready, call, restart };
 })();
 let busyT = 0;
 function busy(on, text = 'Building') { clearTimeout(busyT); if (!on) $('busy').hidden = true; else busyT = setTimeout(() => { $('busy').textContent = text; $('busy').hidden = false; }, 350); }
+let skip = false, good = ''; // `good`: the build when it was last worked out
+/** Something is taking very long: offer a way out, whatever the modeller is doing. */
+function stuck() { clearTimeout(busyT); $('busy').replaceChildren('This is taking long ', h('button', { onclick: unstick }, 'Go back a step')); $('busy').hidden = false; }
+async function unstick() {
+  clearTimeout(busyT); $('busy').textContent = 'Going back';
+  const changed = P && snapDoc() !== good;
+  if (changed) commit(); // so that redo can bring it back
+  skip = true;
+  const done = engine.restart();
+  await building; skip = false;
+  if (!(await done) || !P) return busy(false);
+  if (changed && hist[hi - 1]) await go(-1); else { act = null; S3.setTool(null); await update(); }
+}
 
 let building = null, again = false;
 /** Show the build as it stands (up to the step being changed). Only the newest wish is worked out. */
@@ -148,12 +173,13 @@ function build() {
       const p = P, feats = act && F()?.t !== 'texture' ? P.feats.slice(0, at() + 1) : P.feats;
       busy(true);
       try {
-        const r = await engine.call('build', sk ? feats.slice(0, -1) : feats);
+        const was = snapDoc(), ask = () => engine.call('build', sk ? feats.slice(0, -1) : feats), r = await ask().catch(async (e) => { if (skip) throw e; console.warn('build', e.message); if (!(await engine.restart())) throw e; return ask(); }); // once more with a fresh modeller before giving up
         if (p !== P || !P) break;
         r.steps.forEach((s, i) => { results[i] = { ...s, id: feats[i].id }; });
         cur = r.model;
+        good = was;
         if (!again && !gz) { S3.setModel(cur); preview(); lights(); size(); }
-      } catch (e) { console.error(e); toast('Something went wrong. Try undo.'); }
+      } catch (e) { if (skip) break; console.error(e); toast('Something went wrong. Try undo.'); }
     } while (again);
     building = null; busy(false);
     if (P) { story(); notes(); }
