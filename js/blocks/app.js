@@ -618,14 +618,36 @@ async function partAt(p, one) {
 async function pickPart(p, one) {
   const i = await partAt(p, one), last = P.feats[P.feats.length - 1];
   if (!i) return;
-  if (i.again) return edit(last.id);
+  if (i.again) { await edit(last.id); if (one && act?.id === last.id) await bitAt(p, P.feats); return; }
+  const bit = one && !i.of ? await engine.call('bit', P.feats, i.p || p) : null;
   await addStep(partStep(i, p, one));
-  if (one && i.pieces === 1) toast('This build is all one piece. Choose New piece when you pull a drawing out to keep it separate.');
+  if (bit?.id && act && F()?.one) { act.bit = bit; panel(); }
+  else if (one && i.pieces === 1) toast('This build is all one piece. Choose New piece when you pull a drawing out to keep it separate.');
+}
+/** Was the spot that was tapped on the piece in hand built onto it, so that it could be split off? */
+async function bitAt(p, feats) {
+  const id = act.id, bit = await engine.call('bit', feats, p);
+  if (act?.id !== id) return;
+  act.bit = bit?.id ? bit : null; panel();
+}
+/** What was tapped becomes a piece of its own, and is picked up. */
+async function splitOff() {
+  const f = F(), id = act.bit.id, p = f.at;
+  await finish(true); // nothing was moved yet, so this step goes away
+  const q = P.feats.find((z) => z.id === id);
+  if (!q) return;
+  q.apart = true;
+  await build(); commit();
+  return pickPart(p, true);
 }
 /** The switch is on: every tap picks a piece, and a tap beside the build puts it down. */
 async function tapPiece(e, add) {
   const q = S3.face(e), f = act && F();
-  if (!add && act && F()?.t === 'part' && act.tool && S3.onTool(e, act.base)) return;
+  const on = !add && f?.t === 'part' && act.tool && S3.onTool(e, act.base);
+  if (on) { // the piece in hand, tapped somewhere else: that spot may be a bit that can be split off
+    if (f.one && !f.of && !f.copy && !f.flip) { if (idle(f)) f.at = on.p; await bitAt(on.p, P.feats); }
+    return;
+  }
   if (!q) { if (act) await finish(); return; }
   sel = null;
   if (add && f?.t === 'part' && f.one && !f.copy && !f.flip) return pickPart([...eachOf(f).map((g) => thru3(spots(g, BEDF)[0], g.at)), q.p], true);
@@ -887,6 +909,7 @@ function movePanel(f) {
   if (f.flip) return flipPanel(f);
   const m = (part && !f.d && !f.of && mode === 'size') || (f.of && mode === 'turn') ? 'move' : mode;
   out.push(h('div', { class: 'modes' }, options('', m, [['move', 'Move', 'mv'], ...(f.of ? [] : [['turn', 'Turn', 'turn']]), ...(part && !f.d && !f.of ? [] : [['size', 'Size', 'size']])], (k) => { mode = k; panel(); lights(); })));
+  if (part && act.bit) out.push(act.bit.late || !idle(f) ? note('The bit you tapped was moved or copied together with the rest. Undo that first if you want to split it off.') : h('div', { class: 'f' }, btn('piece', 'Split off just this bit', splitOff, 'big'), note('The bit you tapped gets its own color. Then you can move, copy or mirror it by itself.')));
   if (part || (f.on === 'bed' && !hole && f.op !== 'cut')) out.push(h('div', { class: 'pairs' }, btn('copy', 'Copy', onward(f, copyPart), 'big alt'), btn('mirror', 'Mirror', onward(f, mirrorPart), 'big alt')));
   const fall = () => { const id = act.id; engine.call('drop', before(), f, sizes(f).b[2]).then((r) => { if (act?.id !== id) return; if (r.err) return toast(r.err); if (Math.abs(r.z - (f.z || 0)) < 0.01) return toast('It is already resting.'); change((q) => { q.z = r.z; }); }); };
   const drop = !hole && f.op !== 'cut' && btn('drop', 'Drop it', fall, 'big alt');

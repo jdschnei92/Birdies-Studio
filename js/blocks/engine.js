@@ -964,6 +964,31 @@ export const api = {
       return { id: null, again, alone: false };
     } finally { K.releaseSince(m); }
   },
+  /** What under this spot was built onto something else, and could be a piece of its own? Gives its step, or `late` when it has been moved or copied together with the rest. */
+  bit(feats, p) {
+    replay(feats);
+    const m = K.checkpoint();
+    let late = false;
+    try {
+      const st = states[feats.length - 1], near = st?.shape ? Math.max(0.05, away(st.shape, p) + 0.05) : 0.05; // a texture stands off the plain shape
+      for (let i = feats.length - 1; i > 0; i--) {
+        const f = feats[i], st = states[i];
+        if (st.err || !st.r || st.r.idle) continue;
+        if (f.t === 'part') {
+          const own = partOf(before(i), f), w = own.group.flatMap((g) => { const l = reposed(g.s, g.f); return spots(g.f, BED).filter((q, c) => away(l[c], p) < near); })[0];
+          if (w) p = app(inv(w), p);
+          if (f.one && (w || away(own.me, p) < near)) late = true;
+        } else if (['draw', 'solid', 'face'].includes(f.t)) try {
+          const r = STEPS[f.t](before(i), f), tool = r.parts ? joined(r.parts) : r.tool;
+          if (r.cut || !tool || away(tool, p) >= near) continue;
+          if (f.apart) return {};
+          if (f.t === 'face') { const g = [f.f, ...(f.more || [])].sort((a, b) => Math.hypot(...a.p.map((v, j) => v - p[j])) - Math.hypot(...b.p.map((v, j) => v - p[j])))[0]; p = g.p; continue; } // a pulled side belongs to what it was pulled from
+          return f.on === 'bed' || f.on.board ? {} : { id: f.id, late };
+        } catch { /* not this one */ }
+      }
+      return {};
+    } catch (e) { return { err: e.message }; } finally { K.releaseSince(m); }
+  },
   /** Let a shape fall towards its page until it touches something. `low` is its lowest spot when it isn't lifted. Returns the lift. */
   drop(feats, f, low) {
     const st = ready(feats, f), m = K.checkpoint();
