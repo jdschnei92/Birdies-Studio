@@ -95,12 +95,12 @@ export class Scene {
     this.ondraw?.();
   }
   /** `hue` gives the color of a part by its number. */
-  color(hue) { this.hue = hue; this.paint(); this.draw(); }
+  color(hue) { this.hue = hue; if (this.toolOf?.of) this.toolOf = null; this.paint(); this.draw(); }
   /** Every separate part in its own color. */
   paint() {
     const m = this.model;
     if (!m) return;
-    const g = this.mesh.geometry, c = new Float32Array(g.attributes.position.count * 3), rgb = (m.tints?.length ? m.tints : [0]).map((t) => new THREE.Color(this.hue(t)).toArray()), at = (v, s) => c.set(rgb[s] || rgb[0], v * 3);
+    const g = this.mesh.geometry, c = new Float32Array(g.attributes.position.count * 3), rgb = (m.tints?.length ? m.tints : [0]).map((t, i) => new THREE.Color(this.hue(t, m.keys?.[i])).toArray()), at = (v, s) => c.set(rgb[s] || rgb[0], v * 3);
     if (m.skin) for (let v = 0; v < c.length / 3; v++) at(v, m.skin.of ? m.skin.of[v] : 0);
     else for (const f of m.faces) for (let i = f.a; i < f.a + f.n; i++) at(m.idx[i], f.h ?? f.s);
     g.setAttribute('color', new THREE.BufferAttribute(c, 3));
@@ -273,12 +273,12 @@ export class Scene {
   // ---------- the shape being moved ----------
   /** Show a shape at some places in the world, without waiting for the modeller. look: 'on' like the build, 'ghost' see-through, 'off' only there to be grabbed. */
   setTool(mesh, places = [], look = 'on', tint = 0) {
-    this.toolMat.color.set(mesh?.of ? '#ffffff' : this.hue(tint));
+    this.toolMat.color.set(mesh?.of ? '#ffffff' : typeof tint === 'string' ? tint : this.hue(tint));
     if (this.toolMat.vertexColors !== !!mesh?.of) { this.toolMat.vertexColors = !!mesh?.of; this.toolMat.needsUpdate = true; }
     if (this.toolOf !== mesh) {
       this.toolGeo.dispose(); this.toolGeo = new THREE.BufferGeometry(); this.toolOf = mesh;
       if (mesh) { this.toolGeo.setAttribute('position', new THREE.BufferAttribute(mesh.pos, 3)); this.toolGeo.setAttribute('normal', new THREE.BufferAttribute(mesh.nor, 3)); this.toolGeo.setIndex(new THREE.BufferAttribute(mesh.idx, 1)); }
-      if (mesh?.of) { const c = new Float32Array(mesh.pos.length), rgb = mesh.tints.map((t) => new THREE.Color(this.hue(t)).toArray()); mesh.of.forEach((k, v) => c.set(rgb[k] || rgb[0], v * 3)); this.toolGeo.setAttribute('color', new THREE.BufferAttribute(c, 3)); }
+      if (mesh?.of) { const c = new Float32Array(mesh.pos.length), rgb = mesh.tints.map((t, i) => new THREE.Color(this.hue(t, mesh.keys?.[i])).toArray()); mesh.of.forEach((k, v) => c.set(rgb[k] || rgb[0], v * 3)); this.toolGeo.setAttribute('color', new THREE.BufferAttribute(c, 3)); }
     }
     this.tool.clear();
     if (mesh) for (const m of places) {
