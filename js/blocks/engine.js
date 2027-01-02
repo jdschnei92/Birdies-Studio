@@ -472,9 +472,25 @@ function tints(st) {
     for (const j of from) used.add(j);
     if (from.length) out[i] = Math.min(...from.map((j) => old[j]));
   }
-  for (const i of now.keys()) if (out[i] < 0) { let k = 0; while (out.includes(k) || kept.includes(k)) k++; out[i] = k; }
+  st.news = new Map(); // the numbers that start here, and the number of what each was made from
+  for (const i of now.keys()) if (out[i] < 0) {
+    let k = 0; while (out.includes(k) || kept.includes(k)) k++; out[i] = k;
+    const from = part ? (f.one ? r.ks.map((j) => ({ s: piecesOf(prev)[j].s, n: old[prev.home[j]] })) : r.is.map((j) => ({ s: was[j], n: old[j] }))) : [];
+    st.news.set(k, (from.length > 1 ? from.find((q, j) => reposed(q.s, r.fs[j]).some((s) => inIt(nowAt[i], s))) : from[0])?.n);
+  }
   return (st.tint = out);
 }
+/** A name for each color number that stays the same whatever is built later, and the name of what it was copied from: { key, like }. The build's own is ''. */
+function keys(st) {
+  if (!st.shape) return new Map();
+  if (st.keys) return st.keys;
+  const prev = states[st.i - 1], old = prev ? keys(prev) : new Map(), out = new Map();
+  let c = 0;
+  for (const n of tints(st)) out.set(n, !n ? { key: '' } : (!st.news?.has(n) && old.get(n)) || { key: `${st.f.id}.${c++}`, like: old.get(st.news?.get(n))?.key });
+  return (st.keys = out);
+}
+/** The same for a New piece: what it is a copy of can be read from its name. */
+const ownKey = (p) => { const i = p.apart.lastIndexOf('~'); return { key: p.apart, ...(i > 0 && { like: p.apart.slice(0, i) }) }; };
 /** The pieces that keep their own color even where they touch: { p: the piece, home: the solid it is in, n: its color number }. */
 function marks(st) {
   if (!st.pcs?.some((p) => p.apart)) return [];
@@ -920,6 +936,11 @@ function describe(st, dev = 0.06, ang = 0.22) {
 }
 /** describe(), with the textures on. `skin` is what the finished surface looks like; picking still goes by the plain sides. */
 function finished(st, dev, ang, plain, own = plain ? [] : marks(st)) {
+  const r = dressed(st, dev, ang, plain, own);
+  if (r.m && !plain) { const k = new Map([...keys(st), ...own.map((q) => [q.n, ownKey(q.p)])]); r.m.keys = r.m.tints.map((n) => k.get(n) || { key: '' }); }
+  return r;
+}
+function dressed(st, dev, ang, plain, own) {
   const m = describe(st, dev, ang);
   if (m) { m.tints = tints(st); if (own.length) m.mixed = [...new Set(own.map((q) => q.home))]; } // the parts that hold a New piece
   if (!m || (!st.paint.length && !own.length)) return { m, said: {} };
@@ -1001,13 +1022,14 @@ export const api = {
     const st = ready(feats, f), old = tints(st), m = K.checkpoint();
     try {
       const own = partOf(st, f), stay = staying(st, f, own), was = solidsOf(st.shape), worn = (l) => st.paint.filter((t) => l.some((s) => wears(s, t)));
-      const mk = marks(st), held = (q) => (f.one ? own.ks.some((k) => q.p === st.pcs[k]) : own.is.includes(q.home)), some = (l, own, tint, paint) => l.length && finished({ shape: gather(l), planes: st.planes, paint: paint || worn(l), tint: tint || l.map((s) => old[Math.max(0, (was.length > 1 ? was.findIndex((w) => touching(w, s)) : 0))] ?? 0) }, undefined, undefined, false, own).m;
+      const mk = marks(st), held = (q) => (f.one ? own.ks.some((k) => q.p === st.pcs[k]) : own.is.includes(q.home)), some = (l, own, tint, paint) => l.length && finished({ shape: gather(l), planes: st.planes, keys: keys(st), paint: paint || worn(l), tint: tint || l.map((s) => old[Math.max(0, (was.length > 1 ? was.findIndex((w) => touching(w, s)) : 0))] ?? 0) }, undefined, undefined, false, own).m;
       const put = own.group.map((g) => ({ f: { ...g.f, u: 0, v: 0, z: 0, q: undefined, r: undefined, flip: undefined, pat: undefined }, s: g.s })).map((g) => ({ ...g, t: f.of ? reposed(g.s, g.f)[0] : g.s })); // several are shown in their new sizes
       const sized = f.of && st.paint.length && own.group.length ? { paint: put.flatMap((g) => carried(st.paint.filter((t) => wears(g.s, t)), spots(g.f, BED))) } : null;
       const t = some(put.map((g) => g.t), mk.filter(held).map((q) => (f.of ? { ...q, p: { ...q.p, s: f.one ? put[own.ks.findIndex((k) => st.pcs[k] === q.p)].t : reposed(q.p.s, put[own.is.indexOf(q.home)].f)[0] } } : q)), own.group.map((_, n) => old[f.one ? st.home[own.ks[n]] : own.is[n]]), sized?.paint), s = t.skin, b = f.q0 && boxOf(K.transform(own.me, inv(qMat(f.q0)))), r = (v) => Math.round(v * 20) / 20;
       let fresh = 0; while (old.includes(fresh) || mk.some((q) => q.n === fresh)) fresh++;
+      const who = (f.one ? own.ks : own.is).map((k) => { const q = f.one && mk.find((z) => z.p === st.pcs[k]), n = q ? q.n : old[f.one ? st.home[k] : k]; return { n, k: q ? ownKey(q.p) : keys(st).get(n), apart: !!q }; });
       const alone = f.one && mk.find(held), many = !f.copy && !f.flip && (f.of ? true : !f.one && mk.some(held)), of = many && (s ? s.of : t.faces.reduce((o, q) => { for (let i = q.a; i < q.a + q.n; i++) o[t.idx[i]] = q.h ?? q.s; return o; }, new Uint16Array(t.pos.length / 3)));
-      return { tool: { pos: s ? s.pos : t.pos, nor: s ? s.nor : t.nor, idx: s ? Uint32Array.from({ length: s.pos.length / 3 }, (_, i) => i) : t.idx, ...(of && { of, tints: t.tints }) }, tint: f.copy || f.flip ? fresh : alone ? alone.n : old[own.i], base: some(stay, f.copy || f.flip ? mk : mk.filter((q) => !held(q))) || null, d0: b && { w: r(b[3] - b[0]), d: r(b[4] - b[1]), h: r(b[5] - b[2]) } };
+      return { who, mix: !f.one && mk.some(held), tool: { pos: s ? s.pos : t.pos, nor: s ? s.nor : t.nor, idx: s ? Uint32Array.from({ length: s.pos.length / 3 }, (_, i) => i) : t.idx, ...(of && { of, tints: t.tints, keys: t.keys }) }, tint: f.copy || f.flip ? fresh : alone ? alone.n : old[own.i], base: some(stay, f.copy || f.flip ? mk : mk.filter((q) => !held(q))) || null, d0: b && { w: r(b[3] - b[0]), d: r(b[4] - b[1]), h: r(b[5] - b[2]) } };
     } catch (e) { return { err: e.message }; } finally { release(m); }
   },
   /** Which ready-made shape is under a spot on the build? The latest one wins. `alone`: it is a whole part by itself. `again`: the last step moved this part.

@@ -11,9 +11,13 @@ import { BED as BEDF, HOLES, acrossOf, add, app as thru3, cross, dir, dot, flipO
 import { FONTS, PICS, cleanText, loadFonts, textLoops } from '../text.js';
 
 const $ = (id) => document.getElementById(id);
-const COLORS = ['#ff4f70', '#ffc400', '#2a9df4', '#19a974', '#8a4fd6', '#ff7a2f', '#f4f1ea', '#3a3f4b'];
-/** The color of a separate part by its number: 0 is the build's own, then one after another. */
-const hue = (n) => { const l = ['#ffc400', '#19a974', '#8a4fd6', '#ff7a2f', '#2a9df4', '#ff4f70', '#f4f1ea', '#3a3f4b'].filter((c) => c !== P.color); return n ? l[(n - 1) % l.length] : P.color; };
+const COLORS = ['#ff4f70', '#ffc400', '#2a9df4', '#19a974', '#8a4fd6', '#ff7a2f', '#f4f1ea', '#3a3f4b'], HUES = ['pink', 'yellow', 'blue', 'green', 'purple', 'orange', 'white', 'black'];
+/** The color of a separate part by its number: 0 is the build's own, then one after another. One that she picked for it goes first. */
+const hue = (n, k) => { const l = ['#ffc400', '#19a974', '#8a4fd6', '#ff7a2f', '#2a9df4', '#ff4f70', '#f4f1ea', '#3a3f4b'].filter((c) => c !== P.color); return dyed(k) || (n ? l[(n - 1) % l.length] : P.color); };
+/** The step that a part's name comes from. */
+const madeBy = (key) => key.slice(key.lastIndexOf('~') + 1).split('.')[0];
+/** The color she picked for a part. A copy starts out with the color its original had at the time: P.dyes keeps that for each step. */
+const dyed = (k) => (!k ? '' : P.hues?.[k.key] ?? (k.like !== undefined && P.dyes?.[madeBy(k.key)]?.[k.like]) ?? '') || '';
 const saves = (async () => { try { return await window.claude?.use?.('downloads'); } catch { return null; } })();
 const touchy = (e) => e.pointerType && e.pointerType !== 'mouse';
 const fmt = (v) => String(+(+v).toFixed(1));
@@ -52,7 +56,7 @@ function num(label, val, st, set, { unit: u = 'mm', color, min = -400, max = 400
 }
 /** Does a shape become part of what it sits on, a piece of its own, or a cut? What starts on the table is a piece of its own anyway. */
 const kindPicker = (f, cut, own, set) => options('', cut ? 'cut' : own && f.apart ? 'new' : 'add', [['add', 'Add on', 'addOn'], ...(own ? [['new', 'New piece', 'piece']] : []), ['cut', 'Cut away', 'cutIn']], (v) => { if (v === 'new') f.apart = true; else delete f.apart; set(v === 'new' ? 'add' : v); });
-const NEWPIECE = 'A piece of its own. Double tap it to move or mirror it.';
+const NEWPIECE = 'A piece of its own. Double tap it to move, mirror or color it.';
 const note = (t, cls) => h('p', { class: cls }, t);
 let toastT = 0;
 function toast(t) { $('toast').textContent = t; $('toast').classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => $('toast').classList.remove('on'), 3400); }
@@ -91,10 +95,13 @@ function save(now) {
   };
   if (now) go(); else saveT = setTimeout(go, 500);
 }
-const snapDoc = () => JSON.stringify({ feats: P.feats, color: P.color });
+const snapDoc = () => JSON.stringify({ feats: P.feats, color: P.color, hues: P.hues || {}, dyes: P.dyes || {} });
 function commit() {
+  const f = act && !sk && F(), none = f && idle(f) && f, l = P.feats; // a piece that was only picked up is no step to go back to
+  if (none) P.feats = l.filter((q) => q !== f);
   const s = snapDoc();
-  if (hist[hi]?.s !== s) { hist = hist.slice(Math.max(0, hi - 80), hi + 1); hist.push({ s, act: act?.id, sk: !!sk }); hi = hist.length - 1; save(); }
+  P.feats = l;
+  if (hist[hi]?.s !== s) { hist = hist.slice(Math.max(0, hi - 80), hi + 1); hist.push({ s, act: none ? undefined : act?.id, sk: !!sk }); hi = hist.length - 1; save(); }
   heads();
 }
 async function go(d) {
@@ -211,6 +218,7 @@ async function prepare() {
 async function addStep(f) {
   if (act) await finish(true);
   const s = { id: uid(), ...f };
+  if (s.t === 'part') { const l = (cur?.keys || []).filter(dyed); if (l.length) (P.dyes ||= {})[s.id] = Object.fromEntries(l.map((k) => [k.key, dyed(k)])); }
   P.feats.push(s);
   act = { id: s.id, fresh: true };
   sel = null; arm = ''; shut();
@@ -535,7 +543,7 @@ async function prepareMove(f, fs, id) {
   const base = part ? r.base : r.model;
   if (part) {
     act.page = r.err ? null : { frame: BEDF, where: 'bed', lines: [] };
-    act.tool = r.err ? null : r.tool; act.tint = r.tint;
+    act.tool = r.err ? null : r.tool; act.tint = r.tint; act.who = r.who || []; act.mix = r.mix;
     if (r.d0 && f.d) { for (const k of ['w', 'd', 'h']) if (Math.abs(f.d[k] - f.d0[k]) < 1e-3) f.d[k] = r.d0[k]; f.d0 = r.d0; } // an earlier step may have changed its size
   } else { await getTool(f, id); if (act?.id !== id) return; }
   act.base = base; act.pieces = pieceBoxes(base);
@@ -580,7 +588,43 @@ function places(f) {
 function preview() {
   const f = act && F();
   if (!movable(f) || !act.tool || !act.page || sk) { if (!placing) S3.setTool(null); return; }
-  S3.setTool(act.tool, places(f), isHole(f) || f.op === 'cut' ? 'ghost' : gz?.on || ahead ? 'on' : f.one && !f.flip && !(f.copy && act.fresh) ? 'ghost' : 'off', f.t === 'part' ? act.tint : (f.apart && resultOf(f.id)?.tint) || 0);
+  S3.setTool(act.tool, places(f), isHole(f) || f.op === 'cut' ? 'ghost' : gz?.on || ahead ? 'on' : f.one && !f.flip && !act.bare && !(f.copy && act.fresh) ? 'ghost' : 'off', handHue(f));
+}
+/** The names of the parts in hand, with their color numbers. */
+function inHand(f) {
+  const made = (cur?.keys || []).map((k, i) => ({ k, n: cur.tints[i] })).filter(({ k }) => madeBy(k.key) === f.id);
+  return f.copy || f.flip ? made : [...made, ...(act.who || []).filter((q) => q.apart || !f.one || !made.length)];
+}
+function handHue(f) {
+  if (f.t !== 'part') { const own = inHand(f)[0]; return dyed(own?.k) || hue((f.apart && resultOf(f.id)?.tint) || 0, f.apart ? undefined : { key: '' }); }
+  const own = inHand(f)[0], from = act.who?.[0];
+  return own ? hue(own.n, own.k) : dyed({ key: `${f.id}.`, like: from?.k.key }) || hue(act.tint);
+}
+/** A color for the parts in hand. '' goes back to the automatic one. */
+async function dye(c) {
+  const id = act.id;
+  await settled; if (building) await building; // a fresh copy has no name before it is built
+  if (act?.id !== id) return;
+  const f = F();
+  for (const { k } of inHand(f)) (P.hues ||= {})[k.key] = c;
+  if (!f.copy && !f.flip) for (const { k } of act.who || []) ((P.dyes ||= {})[f.id] ||= {})[k.key] = c; // and for copies that this step makes later
+  act.bare = true;
+  S3.color(hue); commit(); preview(); panel(); overlay();
+}
+/** The button that opens the colors, and the colors. `on` remembers that they are open, `own` says whether she picked this one. */
+function dyes(on, now, own, set) {
+  const dot = (c) => h('button', { class: 'dot', 'aria-label': `Color ${HUES[COLORS.indexOf(c)]}`, 'aria-pressed': String(c === now), style: `background:${c}`, onclick: () => set(c) });
+  const any = h('input', { type: 'color', 'aria-label': 'Any color', value: now });
+  any.addEventListener('change', () => set(any.value));
+  return h('div', { class: 'dyes' }, h('button', { class: 'big alt', 'aria-expanded': String(!!on.dyes), onclick: () => { on.dyes = !on.dyes; panel(); } }, h('i', { style: `background:${now}` }), h('span', {}, 'Color')),
+    on.dyes ? h('div', { class: 'dots' }, COLORS.map(dot), h('label', { class: `dot any${COLORS.includes(now) ? '' : ' on'}`, title: 'Any color' }, any), own ? h('button', { class: 'alt auto', onclick: () => set('') }, 'Automatic') : null) : null);
+}
+const dyePanel = (f) => (f.t !== 'part' || act.mix || !act.who?.length ? null : dyes(act, handHue(f), inHand(f).some(({ k }) => dyed(k)), dye));
+/** The same for a separate part of which a side is picked. */
+function dyeSide() {
+  const i = cur.faces[sel.i].s, k = cur.keys?.[i];
+  if (!k || cur.pieces < 2) return null;
+  return dyes(sel, hue(cur.tints[i], k), !!dyed(k), (c) => { (P.hues ||= {})[k.key] = c; S3.color(hue); commit(); picture(); panel(); });
 }
 /** Put the build without this shape on screen, and let the shape itself follow the pointer. */
 function holdOn() { if (gz.on) return; gz.on = true; S3.setModel(act.base); S3.lightFace(null, -1); $('over').classList.add('held'); }
@@ -746,7 +790,7 @@ function flipPanel(f) {
     if (k === 'lr') g.flip.cx = b[3]; if (k === 'ud') g.flip.cy = b[4];
     if (k !== 'top') setGap(g, way === 'top' ? 20 : Math.max(0, gap));
   })), num('Space between', Math.abs(gap) < 0.05 ? 0 : gap, 1, (v) => change((g) => setGap(g, v)), { min: -200 }),
-  note(way === 'top' ? 'The copy is turned upside down, above or below.' : 'Drag the pink dot to move the mirror line, or the yellow one to turn it. You can drag the copy too.'), note('Parts that touch are joined when you print.')];
+  note(way === 'top' ? 'The copy is turned upside down, above or below.' : 'Drag the pink dot to move the mirror line, or the yellow one to turn it. You can drag the copy too.'), dyePanel(f), note('Parts that touch are joined when you print.')];
 }
 
 // ---------- lining up ----------
@@ -949,6 +993,7 @@ function movePanel(f) {
   out.push(h('div', { class: 'modes' }, options('', m, [['move', 'Move', 'mv'], ...(f.of ? [] : [['turn', 'Turn', 'turn']]), ...(part && !f.d && !f.of ? [] : [['size', 'Size', 'size']])], (k) => { mode = k; panel(); lights(); })));
   if (part || (f.on === 'bed' && !hole && f.op !== 'cut')) out.push(h('div', { class: 'pairs' }, btn('copy', 'Copy', onward(f, copyPart), 'big alt'), btn('mirror', 'Mirror', onward(f, mirrorPart), 'big alt')));
   if (part && f.one && !f.flip && !f.copy && (f.of || cur?.tints.length > 1)) out.push(btn('join', f.of ? 'Join into one piece' : 'Join to what it touches', onward(f, (p) => joinPieces(f.of ? p : [p])), 'big alt'));
+  if (part) out.push(dyePanel(f));
   const fall = () => { const id = act.id; engine.call('drop', before(), f, sizes(f).b[2]).then((r) => { if (act?.id !== id) return; if (r.err) return toast(r.err); if (Math.abs(r.z - (f.z || 0)) < 0.01) return toast('It is already resting.'); change((q) => { q.z = r.z; }); }); };
   const drop = !hole && f.op !== 'cut' && btn('drop', 'Drop it', fall, 'big alt');
   if (m === 'move') {
@@ -1554,7 +1599,7 @@ function selPanel() {
   const whole = mixed && btn('piece', 'Whole piece', () => pickPart(sel.p, true), 'big alt');
   if (own && !sel.own.shared) mine.push(btn('mv', `Move, turn or size the ${name}`, grab('move'), 'big alt'));
   if (!sel.own?.alone || sel.own.shared) mine.push(btn('part', cur.pieces > 1 ? 'Move this whole part' : 'Move the whole build', () => pickPart(sel.p, false), 'big alt'));
-  if (!mixed) mine.push(h('div', { class: 'pairs' }, btn('copy', 'Copy', () => copyPart(sel.p, false), 'big alt'), btn('mirror', 'Mirror', () => mirrorPart(sel.p, false, sel.ref?.n), 'big alt')));
+  if (!mixed) mine.push(dyeSide(), h('div', { class: 'pairs' }, btn('copy', 'Copy', () => copyPart(sel.p, false), 'big alt'), btn('mirror', 'Mirror', () => mirrorPart(sel.p, false, sel.ref?.n), 'big alt')));
   const has = cur.faces[sel.i]?.tex, skin = btn('texture', has ? 'Change the texture' : 'Add a texture', () => textureOn(sel.i, sel.p), 'big alt');
   if (sel.k === 'part') return [head(own ? (HOLE[own.k] || SOLID[own.k])[0] : 'This part'), whole, ...mine, note('This side is curved. You can add a shape to it. To draw over it, use a tilted page from More tools.'), skin, btn('solid', 'Add a shape here', solidShelf, 'big alt')];
   return [head('This side'), btn('draw', 'Draw on it', () => startDraw(r), 'big'), whole, btn('text', 'Write on it', () => startDraw(r, 'text'), 'big alt'), btn('pull', 'Push or pull it', () => addStep({ t: 'face', f: r, h: 5 }).then(commit), 'big alt'), btn('dome', 'Dome it', () => addStep({ t: 'dome', f: r, h: 5 }).then(commit), 'big alt'), skin, btn('solid', 'Add a shape here', solidShelf, 'big alt'), btn('hollow', 'Hollow out from here', () => addStep({ t: 'hollow', f: r, w: 2 }).then(commit), 'big alt'), ...mine, note('Or drag the yellow arrow.')];
@@ -1695,7 +1740,7 @@ async function printSheet() {
   if (act) await finish();
   if (!cur) return toast('Make something first.');
   const b = cur.full || cur.box, close = sheet(h('h2', {}, 'Ready to print'), h('img', { src: S3.shot(420, true), alt: '', style: 'width:100%;max-height:36vh;object-fit:contain' }), note(`${[b[3] - b[0], b[4] - b[1], b[5] - b[2]].map(fmt).join(' × ')} mm. Open the file in Bambu Studio to print it.`),
-    h('div', { class: 'f' }, h('b', {}, 'Color on screen'), h('div', { style: 'display:flex;gap:6px;flex-wrap:wrap' }, COLORS.map((c) => h('button', { 'aria-label': 'Color', style: `width:44px;height:44px;border-radius:50%;background:${c};border:4px solid ${c === P.color ? '#14213d' : '#dde1ee'}`, onclick: () => { P.color = c; S3.color(hue); commit(); picture(); close(); printSheet(); } })))),
+    h('div', { class: 'f' }, h('b', {}, 'Color on screen'), h('div', { style: 'display:flex;gap:6px;flex-wrap:wrap' }, COLORS.map((c) => h('button', { 'aria-label': 'Color', style: `width:44px;height:44px;border-radius:50%;background:${c};border:4px solid ${c === hue(0, { key: '' }) ? '#14213d' : '#dde1ee'}`, onclick: () => { P.color = c; if (P.hues) delete P.hues['']; S3.color(hue); commit(); picture(); close(); printSheet(); } })))),
     btn('save', 'Save print file', () => saveFile(), 'big'), btn('', 'Keep building', () => close(), 'big alt'));
 }
 async function saveFile() {

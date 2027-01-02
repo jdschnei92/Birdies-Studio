@@ -75,6 +75,11 @@ input[type=number]::-webkit-inner-spin-button{display:none}
 .pair{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .big{flex:none}
 .big.no{color:#b3123a}
+#panel .dyes button.big{width:100%}#panel .dyes i{width:22px;height:22px;border-radius:50%;border:2px solid var(--line);flex:none}
+#panel .dots{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+#panel .dot{width:44px;height:44px;min-height:0;padding:0;border-radius:50%;border:4px solid var(--line);flex:none}#panel .dot[aria-pressed=true],#panel .dot.on{border-color:var(--ink)}
+#panel .dot.any{position:relative;overflow:hidden;background:conic-gradient(#ff4f70,#ffc400,#19a974,#2a9df4,#8a4fd6,#ff4f70);cursor:pointer}#panel .dot.any input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
+#panel .dots .auto{min-height:44px;padding:0 14px}
 #panel .warn{background:#ffe1e6;color:#8d1130;border-radius:14px;padding:10px 12px}
 .gridl{stroke:#2450d8;stroke-opacity:.13;vector-effect:non-scaling-stroke}.gridl.b{stroke-opacity:.32}
 .under{fill:none;stroke:var(--ink);stroke-width:2.5;stroke-dasharray:2 6;stroke-linecap:round}
