@@ -780,10 +780,10 @@ const STEPS = {
     const P = piecesOf(st), ks = [];
     for (const p of f.at) { const v = K.makeVertex(...p), d = P.map((q) => K.distanceBetween(v, q.s)), k = d.reduce((a, x, j) => (x < d[a] + 1e-3 ? j : a), 0); if (P.length && !ks.includes(k)) ks.push(k); }
     if (ks.length === 1) P.forEach((q, j) => { if (j !== ks[0] && touching(q.s, P[ks[0]].s)) ks.push(j); });
-    if (ks.length < 2) throw new Oops("This piece doesn't touch anything yet. Slide it against another piece, then join them.");
+    if (ks.length < 2) throw new Oops("This part doesn't touch anything yet. Slide it against another part, then join them.");
     const got = [ks[0]];
     for (const a of got) for (const b of ks) if (!got.includes(b) && touching(P[a].s, P[b].s)) got.push(b);
-    if (got.length < ks.length) throw new Oops("These pieces don't all touch. Slide them together, then join them.");
+    if (got.length < ks.length) throw new Oops("These parts don't all touch. Slide them together, then join them.");
     return { shape: st.shape, ks };
   },
   round(st, f) {
@@ -803,7 +803,7 @@ const STEPS = {
         pick = pick.filter((i) => { const m = K.checkpoint(); try { K.fillet(s, [es[i]], 0.3); return true; } catch { return false; } finally { release(m); } });
         if (pick.length) [t, r] = fit();
       }
-      if (!t) throw new Oops("That corner is too tricky to round. Try fewer edges, or round it before adding the next piece.");
+      if (!t) throw new Oops("That corner is too tricky to round. Try fewer edges, or round it before adding the next part.");
       used = Math.min(used, r);
       edges.push(...pick.map((i) => ({ e: es[i], r, i: at })));
       return t;
